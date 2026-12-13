@@ -56,6 +56,7 @@ const MUSCRIPTOR_MEDIUM_LAYERS = 24;
 
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.wasmPaths = ORT_WASM_CDN;
+ort.env.logLevel = 'error';
 
 export type MidiTabWorkerRequest =
   | {
@@ -182,6 +183,7 @@ async function createSessionWithFallback(
   source: ArrayBuffer | Uint8Array,
   preferWebGpu: boolean,
   externalData?: ort.InferenceSession.SessionOptions['externalData'],
+  webgpuPreferredOutputLocation?: ort.InferenceSession.SessionOptions['preferredOutputLocation'],
 ): Promise<{ session: ort.InferenceSession; backend: 'webgpu' | 'wasm' }> {
   const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
   if (preferWebGpu) {
@@ -189,7 +191,11 @@ async function createSessionWithFallback(
       const session = await ort.InferenceSession.create(bytes, {
         executionProviders: ['webgpu'],
         graphOptimizationLevel: 'all',
+        logSeverityLevel: 3,
         ...(externalData ? { externalData } : {}),
+        ...(webgpuPreferredOutputLocation
+          ? { preferredOutputLocation: webgpuPreferredOutputLocation }
+          : {}),
       });
       return { session, backend: 'webgpu' };
     } catch {
@@ -199,6 +205,7 @@ async function createSessionWithFallback(
   const session = await ort.InferenceSession.create(bytes, {
     executionProviders: ['wasm'],
     graphOptimizationLevel: 'all',
+    logSeverityLevel: 3,
     ...(externalData ? { externalData } : {}),
   });
   return { session, backend: 'wasm' };
@@ -269,8 +276,18 @@ async function getMuscriptorSmallSessions(
   });
 
   const caps = await getWebGpuCapabilities();
-  const condRes = await createSessionWithFallback(condBuffer, caps.supported);
-  const lmRes = await createSessionWithFallback(lmBuffer, caps.supported);
+  const lmRes = await createSessionWithFallback(lmBuffer, caps.supported, undefined, {
+    logits: 'cpu',
+    present_k: 'gpu-buffer',
+    present_v: 'gpu-buffer',
+  });
+  const useWebGpuForCond = lmRes.backend === 'webgpu';
+  const condRes = await createSessionWithFallback(
+    condBuffer,
+    useWebGpuForCond,
+    undefined,
+    useWebGpuForCond ? { prefix: 'gpu-buffer' } : undefined,
+  );
 
   cachedMuscriptorSmall = {
     cond: condRes.session,
@@ -278,6 +295,20 @@ async function getMuscriptorSmallSessions(
     backend: lmRes.backend,
   };
   return cachedMuscriptorSmall;
+}
+
+function buildMuscriptorMediumPreferredOutputLocation(): Record<
+  string,
+  ort.Tensor.DataLocation
+> {
+  const locations: Record<string, ort.Tensor.DataLocation> = {
+    logits: 'cpu',
+  };
+  for (let l = 0; l < MUSCRIPTOR_MEDIUM_LAYERS; l++) {
+    locations[`present.${l}.key`] = 'gpu-buffer';
+    locations[`present.${l}.value`] = 'gpu-buffer';
+  }
+  return locations;
 }
 
 async function getMuscriptorMediumSessions(
@@ -327,6 +358,8 @@ async function getMuscriptorMediumSessions(
   const cond = await ort.InferenceSession.create(new Uint8Array(condBuffer), {
     executionProviders: ['webgpu'],
     graphOptimizationLevel: 'all',
+    logSeverityLevel: 3,
+    preferredOutputLocation: { condition_embeds: 'gpu-buffer' },
     externalData: [
       { path: 'conditioner.onnx.data', data: new Uint8Array(condDataBuffer) },
     ],
@@ -334,6 +367,8 @@ async function getMuscriptorMediumSessions(
   const lm = await ort.InferenceSession.create(new Uint8Array(lmBuffer), {
     executionProviders: ['webgpu'],
     graphOptimizationLevel: 'all',
+    logSeverityLevel: 3,
+    preferredOutputLocation: buildMuscriptorMediumPreferredOutputLocation(),
     externalData: [
       { path: 'model.onnx.data', data: new Uint8Array(lmDataBuffer) },
     ],
@@ -621,10 +656,17 @@ async function runMuscriptorSmallPass(params: {
 
   const tracker = new MuscriptorOpenNoteTracker();
   const chunkBuf = new Float32Array(MUSCRIPTOR_CHUNK_SAMPLES);
+  const engineLabel = passLabel ? `MuScriptor ${passLabel}` : 'MuScriptor Small';
 
   try {
     for (let c = 0; c < numChunks; c++) {
       if (signal.aborted || activeJobId !== jobId) return null;
+
+      postProgress(jobId, {
+        phase: 'transcribing',
+        message: `${engineLabel} · chunk ${c + 1}/${numChunks} · encoding audio...`,
+        progress: progressBase + progressSpan * (c / numChunks),
+      });
 
       chunkBuf.fill(0);
       const srcStart = c * MUSCRIPTOR_CHUNK_SAMPLES;
@@ -668,21 +710,22 @@ async function runMuscriptorSmallPass(params: {
         pastK = new ort.Tensor('float32', new Float32Array(0), [14, 1, 0, 12, 64]);
         pastV = new ort.Tensor('float32', new Float32Array(0), [14, 1, 0, 12, 64]);
 
+        postProgress(jobId, {
+          phase: 'transcribing',
+          message:
+            c === 0
+              ? `${engineLabel} · chunk 1/${numChunks} · prefill & compiling WebGPU shaders...`
+              : `${engineLabel} · chunk ${c + 1}/${numChunks} · prefill...`,
+          progress: progressBase + progressSpan * ((c + 0.04) / numChunks),
+        });
+
+        let decodeStartMs = 0;
+        let lastProgressMs = 0;
+
         for (let step = 0; step < MUSCRIPTOR_MAX_CHUNK_TOKENS; step++) {
           if (signal.aborted || activeJobId !== jobId) {
             curTokens.dispose();
             return null;
-          }
-
-          if (step % 16 === 0) {
-            const chunkFrac = (c + Math.min(0.95, step / 400)) / numChunks;
-            postProgress(jobId, {
-              phase: 'transcribing',
-              message: passLabel
-                ? `MuScriptor ${passLabel} · chunk ${c + 1}/${numChunks} (${step} tok)...`
-                : `MuScriptor Small · chunk ${c + 1}/${numChunks} (${step} tok)...`,
-              progress: progressBase + progressSpan * chunkFrac,
-            });
           }
 
           const lmOut: Record<string, ort.Tensor> = await lm.run({
@@ -708,6 +751,29 @@ async function runMuscriptorSmallPass(params: {
           const stride = logitsTensor.dims[logitsTensor.dims.length - 1] || VOCAB_SIZE;
           const offset = Math.max(0, logitsData.length - stride);
           logitsTensor.dispose();
+
+          const now = performance.now();
+          if (step === 0) {
+            decodeStartMs = now;
+            lastProgressMs = now;
+            const chunkFrac = (c + 0.08) / numChunks;
+            postProgress(jobId, {
+              phase: 'transcribing',
+              message: `${engineLabel} · chunk ${c + 1}/${numChunks} · 1 tok...`,
+              progress: progressBase + progressSpan * chunkFrac,
+            });
+          } else if (now - lastProgressMs >= 250) {
+            lastProgressMs = now;
+            const elapsedSec = Math.max(0.001, (now - decodeStartMs) / 1000);
+            const tokPerSec = step / elapsedSec;
+            const chunkFrac =
+              (c + 0.08 + 0.9 * Math.min(1, (step + 1) / 350)) / numChunks;
+            postProgress(jobId, {
+              phase: 'transcribing',
+              message: `${engineLabel} · chunk ${c + 1}/${numChunks} · ${step + 1} tok (${tokPerSec.toFixed(1)} tok/s)`,
+              progress: progressBase + progressSpan * chunkFrac,
+            });
+          }
 
           const nextTok = pickGreedyToken(logitsData, offset, forbidden);
           if (nextTok === TOKEN_EOS) break;
@@ -796,10 +862,17 @@ async function runMuscriptorMediumPass(params: {
 
   const tracker = new MuscriptorOpenNoteTracker();
   const chunkBuf = new Float32Array(MUSCRIPTOR_CHUNK_SAMPLES);
+  const engineLabel = passLabel ? `MuScriptor ${passLabel}` : 'MuScriptor Medium';
 
   try {
     for (let c = 0; c < numChunks; c++) {
       if (signal.aborted || activeJobId !== jobId) return null;
+
+      postProgress(jobId, {
+        phase: 'transcribing',
+        message: `${engineLabel} · chunk ${c + 1}/${numChunks} · encoding audio...`,
+        progress: progressBase + progressSpan * (c / numChunks),
+      });
 
       chunkBuf.fill(0);
       const srcStart = c * MUSCRIPTOR_CHUNK_SAMPLES;
@@ -849,21 +922,22 @@ async function runMuscriptorMediumPass(params: {
           prefillTokens.length,
         ]);
 
+        postProgress(jobId, {
+          phase: 'transcribing',
+          message:
+            c === 0
+              ? `${engineLabel} · chunk 1/${numChunks} · prefill & compiling WebGPU shaders...`
+              : `${engineLabel} · chunk ${c + 1}/${numChunks} · prefill...`,
+          progress: progressBase + progressSpan * ((c + 0.04) / numChunks),
+        });
+
+        let decodeStartMs = 0;
+        let lastProgressMs = 0;
+
         for (let step = 0; step < MUSCRIPTOR_MAX_CHUNK_TOKENS; step++) {
           if (signal.aborted || activeJobId !== jobId) {
             curTokens.dispose();
             return null;
-          }
-
-          if (step % 16 === 0) {
-            const chunkFrac = (c + Math.min(0.95, step / 400)) / numChunks;
-            postProgress(jobId, {
-              phase: 'transcribing',
-              message: passLabel
-                ? `MuScriptor ${passLabel} · chunk ${c + 1}/${numChunks} (${step} tok)...`
-                : `MuScriptor Medium · chunk ${c + 1}/${numChunks} (${step} tok)...`,
-              progress: progressBase + progressSpan * chunkFrac,
-            });
           }
 
           const feeds: Record<string, ort.Tensor> = {
@@ -900,6 +974,29 @@ async function runMuscriptorMediumPass(params: {
           const stride = logitsTensor.dims[logitsTensor.dims.length - 1] || 1395;
           const offset = Math.max(0, logitsData.length - stride);
           logitsTensor.dispose();
+
+          const now = performance.now();
+          if (step === 0) {
+            decodeStartMs = now;
+            lastProgressMs = now;
+            const chunkFrac = (c + 0.08) / numChunks;
+            postProgress(jobId, {
+              phase: 'transcribing',
+              message: `${engineLabel} · chunk ${c + 1}/${numChunks} · 1 tok...`,
+              progress: progressBase + progressSpan * chunkFrac,
+            });
+          } else if (now - lastProgressMs >= 250) {
+            lastProgressMs = now;
+            const elapsedSec = Math.max(0.001, (now - decodeStartMs) / 1000);
+            const tokPerSec = step / elapsedSec;
+            const chunkFrac =
+              (c + 0.08 + 0.9 * Math.min(1, (step + 1) / 350)) / numChunks;
+            postProgress(jobId, {
+              phase: 'transcribing',
+              message: `${engineLabel} · chunk ${c + 1}/${numChunks} · ${step + 1} tok (${tokPerSec.toFixed(1)} tok/s)`,
+              progress: progressBase + progressSpan * chunkFrac,
+            });
+          }
 
           const nextTok = pickGreedyToken(logitsData, offset, forbidden);
           if (nextTok === TOKEN_EOS) break;

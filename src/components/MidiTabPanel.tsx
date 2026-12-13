@@ -678,7 +678,7 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             <span className="text-[11px] text-[var(--text-muted)]">
               {engine === 'basic-pitch'
                 ? 'Detects pitch bends smoothly; works best on isolated guitar.'
-                : 'Instrument-aware Transformer (no bends); excels even on dense Full Mixes.'}
+                : 'Instrument-aware Transformer (no bends); excels even on dense Full Mixes. Tip: test on an A–B Loop first (first chunk compiles WebGPU shaders).'}
             </span>
           </div>
 

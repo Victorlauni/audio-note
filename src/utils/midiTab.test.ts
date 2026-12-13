@@ -345,12 +345,17 @@ describe('MuScriptor tokenizer, chunk tracker, and log-mel DSP', () => {
     expect(mel.length).toBe(MUSCRIPTOR_MEL_FRAMES * MUSCRIPTOR_MEL_BINS);
 
     const floor = Math.log(1e-6) - 1e-4;
+    let allFinite = true;
+    let minVal = Infinity;
     let peak = -Infinity;
     for (let i = 0; i < mel.length; i++) {
-      expect(Number.isFinite(mel[i])).toBe(true);
-      expect(mel[i]).toBeGreaterThanOrEqual(floor);
-      if (mel[i] > peak) peak = mel[i];
+      const v = mel[i];
+      if (!Number.isFinite(v)) allFinite = false;
+      if (v < minVal) minVal = v;
+      if (v > peak) peak = v;
     }
+    expect(allFinite).toBe(true);
+    expect(minVal).toBeGreaterThanOrEqual(floor);
     expect(peak).toBeGreaterThan(2);
   });
 });
