@@ -1,5 +1,5 @@
 import { clamp } from '../utils/time';
-import { EQ_BAND_FREQS, type EqSettings } from './eqPresets';
+import type { EqBand, EqSettings } from './eqPresets';
 
 export type BiquadType = 'highpass' | 'lowpass' | 'lowshelf' | 'peaking' | 'highshelf';
 
@@ -126,6 +126,23 @@ export function computeBiquadMagnitudeDb(
 }
 
 /**
+ * Computes magnitude dB curve for a single parametric band across evalFreqs.
+ */
+export function computeSingleBandCurve(
+  band: EqBand,
+  evalFreqs: number[],
+  sampleRate = 48000,
+): number[] {
+  if (!band.enabled || Math.abs(band.gain) < 1e-4) {
+    return evalFreqs.map(() => 0);
+  }
+  const q = band.type === 'peaking' ? band.q : 0.707;
+  return evalFreqs.map((f) =>
+    computeBiquadMagnitudeDb(band.type, band.freq, q, band.gain, f, sampleRate),
+  );
+}
+
+/**
  * Computes the combined dB curve ignoring eq.enabled (useful for dimmed bypassed preview).
  */
 export function computeRawEqCurve(
@@ -141,13 +158,10 @@ export function computeRawEqCurve(
     if (eq.lpfEnabled) {
       db += computeBiquadMagnitudeDb('lowpass', eq.lpfFreq, 0.707, 0, f, sampleRate);
     }
-    for (let i = 0; i < EQ_BAND_FREQS.length; i++) {
-      const gain = eq.bands[i] ?? 0;
-      if (Math.abs(gain) < 1e-4) continue;
-      const type: BiquadType =
-        i === 0 ? 'lowshelf' : i === EQ_BAND_FREQS.length - 1 ? 'highshelf' : 'peaking';
-      const q = type === 'peaking' ? 1.1 : 0.707;
-      db += computeBiquadMagnitudeDb(type, EQ_BAND_FREQS[i], q, gain, f, sampleRate);
+    for (const band of eq.bands) {
+      if (!band.enabled || Math.abs(band.gain) < 1e-4) continue;
+      const q = band.type === 'peaking' ? band.q : 0.707;
+      db += computeBiquadMagnitudeDb(band.type, band.freq, q, band.gain, f, sampleRate);
     }
     return db;
   });

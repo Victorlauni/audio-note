@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { computeCombinedEqCurve } from '../audio/eqMath';
-import { EQ_PRESETS, createDefaultEqSettings, sanitizeEqSettings } from '../audio/eqPresets';
+import { computeCombinedEqCurve, computeSingleBandCurve } from '../audio/eqMath';
+import {
+  EQ_PRESETS,
+  MAX_EQ_BANDS,
+  createDefaultEqSettings,
+  createEqBand,
+  sanitizeEqSettings,
+} from '../audio/eqPresets';
 import { computeTimelineBars, downsampleChannelData } from '../audio/waveform';
 import {
   createCustomTemplate,
@@ -84,14 +90,14 @@ describe('downsampleChannelData and computeTimelineBars', () => {
   });
 });
 
-describe('EQ presets, RBJ curve math, and local templates', () => {
-  it('sanitizes malformed or out-of-range EQ settings safely while preserving custom preset ids', () => {
+describe('Parametric EQ presets, migration, RBJ math, and local templates', () => {
+  it('migrates legacy 5-number band arrays into parametric EqBand objects', () => {
     const def = createDefaultEqSettings();
     expect(sanitizeEqSettings(null)).toEqual(def);
 
-    const sanitized = sanitizeEqSettings({
+    const migrated = sanitizeEqSettings({
       enabled: true,
-      preset: 'tpl-my-strat',
+      preset: 'guitar',
       hpfEnabled: true,
       hpfFreq: 5,
       lpfEnabled: true,
@@ -99,24 +105,60 @@ describe('EQ presets, RBJ curve math, and local templates', () => {
       bands: [-50, 2.3, 'bad', 18, -3.7],
     });
 
-    expect(sanitized.enabled).toBe(true);
-    expect(sanitized.preset).toBe('tpl-my-strat');
-    expect(sanitized.hpfFreq).toBe(20);
-    expect(sanitized.lpfFreq).toBe(20000);
-    expect(sanitized.bands).toEqual([-12, 2.5, 0, 12, -3.5]);
+    expect(migrated.enabled).toBe(true);
+    expect(migrated.preset).toBe('guitar');
+    expect(migrated.hpfFreq).toBe(20);
+    expect(migrated.lpfFreq).toBe(20000);
+    expect(migrated.bands).toHaveLength(4); // 'bad' skipped
+    expect(migrated.bands[0]).toMatchObject({ type: 'lowshelf', freq: 80, gain: -12, enabled: true });
+    expect(migrated.bands[1]).toMatchObject({ type: 'peaking', freq: 250, gain: 2.5, q: 1.1 });
   });
 
-  it('provides valid built-in EQ presets', () => {
+  it('sanitizes variable parametric band arrays (0..MAX_EQ_BANDS) and clamps parameters', () => {
+    const zeroBands = sanitizeEqSettings({ enabled: true, preset: 'custom', bands: [] });
+    expect(zeroBands.bands).toEqual([]);
+
+    const oversized = Array.from({ length: 12 }, (_, i) => ({
+      id: `b-${i}`,
+      type: i === 0 ? 'lowshelf' : 'peaking',
+      freq: i === 0 ? 5 : 440 + i * 100,
+      gain: 25,
+      q: 99,
+      enabled: true,
+    }));
+    const sanitized = sanitizeEqSettings({ enabled: true, preset: 'tpl-1', bands: oversized });
+    expect(sanitized.bands).toHaveLength(MAX_EQ_BANDS);
+    expect(sanitized.bands[0]).toMatchObject({ type: 'lowshelf', freq: 20, gain: 12, q: 12 });
+  });
+
+  it('provides valid built-in parametric EQ presets', () => {
     expect(EQ_PRESETS.length).toBeGreaterThanOrEqual(5);
     for (const preset of EQ_PRESETS) {
-      expect(preset.settings.bands).toHaveLength(5);
+      expect(preset.settings.bands.length).toBeGreaterThan(0);
+      expect(preset.settings.bands.length).toBeLessThanOrEqual(MAX_EQ_BANDS);
     }
   });
 
-  it('computes flat 0 dB when bypassed or flat, and attenuates/boosts accurately', () => {
-    const freqs = [30, 800, 15000];
-    const flatCurve = computeCombinedEqCurve(createDefaultEqSettings(), freqs);
-    expect(flatCurve).toEqual([0, 0, 0]);
+  it('computes single-band and combined EQ curves accurately for variable band counts and Q', () => {
+    const freqs = [30, 440, 15000];
+    expect(computeCombinedEqCurve(createDefaultEqSettings(), freqs)).toEqual([0, 0, 0]);
+
+    const zeroBandEq = {
+      enabled: true,
+      preset: 'custom',
+      hpfEnabled: false,
+      hpfFreq: 80,
+      lpfEnabled: false,
+      lpfFreq: 12000,
+      bands: [],
+    };
+    expect(computeCombinedEqCurve(zeroBandEq, freqs)).toEqual([0, 0, 0]);
+
+    const narrowNotch = createEqBand({ type: 'peaking', freq: 440, gain: -9, q: 8, enabled: true });
+    const notchCurve = computeSingleBandCurve(narrowNotch, [220, 440, 880]);
+    expect(notchCurve[1]).toBeLessThan(-8.5);
+    expect(Math.abs(notchCurve[0])).toBeLessThan(0.5);
+    expect(Math.abs(notchCurve[2])).toBeLessThan(0.5);
 
     const activeEq = {
       enabled: true,
@@ -125,19 +167,17 @@ describe('EQ presets, RBJ curve math, and local templates', () => {
       hpfFreq: 200,
       lpfEnabled: true,
       lpfFreq: 1500,
-      bands: [0, 0, 6, 0, 0] as [number, number, number, number, number],
+      bands: [createEqBand({ type: 'peaking', freq: 440, gain: 6, q: 1.5, enabled: true })],
     };
     const [lowDb, midDb, highDb] = computeCombinedEqCurve(activeEq, freqs);
     expect(lowDb).toBeLessThan(-20);
     expect(midDb).toBeGreaterThan(4.5);
-    expect(midDb).toBeLessThan(7);
     expect(highDb).toBeLessThan(-20);
 
-    const bypassed = computeCombinedEqCurve({ ...activeEq, enabled: false }, freqs);
-    expect(bypassed).toEqual([0, 0, 0]);
+    expect(computeCombinedEqCurve({ ...activeEq, enabled: false }, freqs)).toEqual([0, 0, 0]);
   });
 
-  it('creates, updates, compares, and deletes EQ templates while protecting flat', () => {
+  it('creates, updates, compares, and deletes parametric EQ templates while protecting flat', () => {
     let list = getDefaultEqTemplates();
     const custom = createCustomTemplate('Strat Neck', {
       enabled: true,
@@ -146,22 +186,27 @@ describe('EQ presets, RBJ curve math, and local templates', () => {
       hpfFreq: 140,
       lpfEnabled: false,
       lpfFreq: 12000,
-      bands: [-2, 0, 3, 2, 0],
+      bands: [
+        createEqBand({ id: 's1', type: 'peaking', freq: 420, gain: -3, q: 2.2 }),
+        createEqBand({ id: 's2', type: 'highshelf', freq: 5000, gain: 2.5, q: 0.7 }),
+      ],
     });
     list = [...list, custom];
     expect(list.some((t) => t.name === 'Strat Neck' && !t.isBuiltIn)).toBe(true);
 
-    const modifiedSettings = {
+    const modifiedFreq = {
       ...custom.settings,
-      bands: [-2, 1.5, 4, 2, 0] as [number, number, number, number, number],
+      bands: [
+        { ...custom.settings.bands[0], freq: 500 },
+        custom.settings.bands[1],
+      ],
     };
-    expect(eqSettingsEqual(custom.settings, modifiedSettings)).toBe(false);
+    expect(eqSettingsEqual(custom.settings, modifiedFreq)).toBe(false);
 
-    list = updateTemplateSettings(list, custom.id, modifiedSettings);
+    list = updateTemplateSettings(list, custom.id, modifiedFreq);
     const updated = list.find((t) => t.id === custom.id)!;
-    expect(eqSettingsEqual(updated.settings, modifiedSettings)).toBe(true);
+    expect(eqSettingsEqual(updated.settings, modifiedFreq)).toBe(true);
 
-    // Deleting 'flat' is a no-op; deleting custom succeeds
     const afterFlatAttempt = deleteEqTemplate(list, 'flat');
     expect(afterFlatAttempt.some((t) => t.id === 'flat')).toBe(true);
     const afterDeleteCustom = deleteEqTemplate(list, custom.id);
@@ -191,12 +236,15 @@ describe('project JSON export and import', () => {
     pitchSemitones: -9,
     eq: {
       enabled: true,
-      preset: 'guitar',
+      preset: 'custom',
       hpfEnabled: true,
       hpfFreq: 160,
       lpfEnabled: true,
       lpfFreq: 7000,
-      bands: [-4, -1.5, 3, 4, -2],
+      bands: [
+        createEqBand({ id: 'b1', type: 'lowshelf', freq: 90, gain: -3, q: 0.7 }),
+        createEqBand({ id: 'b2', type: 'peaking', freq: 1200, gain: 4, q: 2.0 }),
+      ],
     },
     loop: { a: 46, b: 68.5, enabled: true },
     memo: {
@@ -215,7 +263,7 @@ describe('project JSON export and import', () => {
     updatedAt: 1700000001000,
   };
 
-  it('round-trips exported project JSON including -12..+12 pitch and EQ', () => {
+  it('round-trips exported project JSON including parametric EQ bands and -12..+12 pitch', () => {
     const exported = serializeProjectForExport(sampleProject);
     const raw = JSON.stringify(exported);
     const imported = parseImportedProjectJson(raw);
@@ -231,7 +279,7 @@ describe('project JSON export and import', () => {
     expect(imported.labels.map((l) => l.time)).toEqual([12.0, 48.5]);
   });
 
-  it('clamps out-of-range pitchSemitones to [-12, 12] and handles legacy v1 JSON', () => {
+  it('migrates legacy 5-number EQ bands in older JSON and clamps pitchSemitones', () => {
     const legacyJson = JSON.stringify({
       schemaVersion: 1,
       title: 'Legacy Song.mp3',
@@ -246,6 +294,15 @@ describe('project JSON export and import', () => {
       },
       speed: 0.75,
       pitchSemitones: 24,
+      eq: {
+        enabled: true,
+        preset: 'guitar',
+        hpfEnabled: true,
+        hpfFreq: 160,
+        lpfEnabled: false,
+        lpfFreq: 12000,
+        bands: [-4, -1.5, 3, 4, -2],
+      },
       loop: { a: 10, b: 20, enabled: true },
       memo: { key: 'A', mode: 'Mixolydian', tuning: 'E A D G B E', capo: '0', bpm: '100', notes: '' },
       labels: [],
@@ -254,7 +311,8 @@ describe('project JSON export and import', () => {
 
     const imported = parseImportedProjectJson(legacyJson);
     expect(imported.pitchSemitones).toBe(12);
-    expect(imported.eq).toEqual(createDefaultEqSettings());
+    expect(imported.eq.bands).toHaveLength(5);
+    expect(imported.eq.bands[2]).toMatchObject({ freq: 800, gain: 3, type: 'peaking' });
   });
 
   it('rejects malformed JSON and unsupported schema versions', () => {

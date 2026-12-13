@@ -1,5 +1,6 @@
 import {
   EQ_PRESETS,
+  cloneEqSettings,
   sanitizeEqSettings,
   type EqSettings,
 } from '../audio/eqPresets';
@@ -18,10 +19,7 @@ export function getDefaultEqTemplates(): EqTemplate[] {
     id: p.id,
     name: p.label,
     isBuiltIn: true,
-    settings: {
-      ...p.settings,
-      bands: [...p.settings.bands],
-    },
+    settings: cloneEqSettings(p.settings),
   }));
 }
 
@@ -75,7 +73,7 @@ export function saveEqTemplates(templates: EqTemplate[]): void {
 export function createCustomTemplate(name: string, settings: EqSettings): EqTemplate {
   const cleanName = name.trim() || 'Custom EQ';
   const id = `tpl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-  const sanitized = sanitizeEqSettings(settings);
+  const sanitized = cloneEqSettings(sanitizeEqSettings(settings));
   return {
     id,
     name: cleanName,
@@ -93,7 +91,7 @@ export function updateTemplateSettings(
   id: string,
   settings: EqSettings,
 ): EqTemplate[] {
-  const sanitized = sanitizeEqSettings(settings);
+  const sanitized = cloneEqSettings(sanitizeEqSettings(settings));
   return templates.map((t) =>
     t.id === id
       ? {
@@ -115,15 +113,29 @@ export function deleteEqTemplate(templates: EqTemplate[], id: string): EqTemplat
 
 export function resetDefaultEqTemplates(existingTemplates?: EqTemplate[]): EqTemplate[] {
   const defaults = getDefaultEqTemplates();
-  const customOnly = (existingTemplates ?? []).filter((t) => !t.isBuiltIn);
+  const customOnly = (existingTemplates ?? [])
+    .filter((t) => !t.isBuiltIn)
+    .map((t) => ({ ...t, settings: cloneEqSettings(t.settings) }));
   return [...defaults, ...customOnly];
 }
 
 export function eqSettingsEqual(a: EqSettings, b: EqSettings): boolean {
   if (a.hpfEnabled !== b.hpfEnabled || a.hpfFreq !== b.hpfFreq) return false;
   if (a.lpfEnabled !== b.lpfEnabled || a.lpfFreq !== b.lpfFreq) return false;
-  for (let i = 0; i < 5; i++) {
-    if (Math.abs((a.bands[i] ?? 0) - (b.bands[i] ?? 0)) > 0.01) return false;
+  if (a.bands.length !== b.bands.length) return false;
+  for (let i = 0; i < a.bands.length; i++) {
+    const ba = a.bands[i];
+    const bb = b.bands[i];
+    if (!ba || !bb) return false;
+    if (
+      ba.type !== bb.type ||
+      ba.enabled !== bb.enabled ||
+      Math.abs(ba.freq - bb.freq) > 0.5 ||
+      Math.abs(ba.gain - bb.gain) > 0.01 ||
+      Math.abs(ba.q - bb.q) > 0.01
+    ) {
+      return false;
+    }
   }
   return true;
 }

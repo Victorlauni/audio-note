@@ -1,9 +1,10 @@
 import { clamp } from '../utils/time';
-import { EQ_BAND_FREQS, createDefaultEqSettings, type EqSettings } from './eqPresets';
+import { MAX_EQ_BANDS, createDefaultEqSettings, type EqSettings } from './eqPresets';
 
 /**
- * Zero-latency Web Audio filter + 5-band EQ + soft limiter chain.
- * Smoothly ramps parameter updates to avoid clicks and pops.
+ * Zero-latency Web Audio filter + up-to-8-band parametric EQ + soft limiter chain.
+ * Pre-allocates all MAX_EQ_BANDS BiquadFilterNodes in series so adding/removing bands
+ * never disconnects audio nodes or introduces clicks.
  */
 export class WebAudioDspChain {
   readonly input: GainNode;
@@ -28,17 +29,11 @@ export class WebAudioDspChain {
     this.lpf.Q.value = 0.707;
     this.lpf.frequency.value = Math.min(22000, ctx.sampleRate * 0.48);
 
-    this.eqFilters = EQ_BAND_FREQS.map((freq, index) => {
+    this.eqFilters = Array.from({ length: MAX_EQ_BANDS }, () => {
       const filter = ctx.createBiquadFilter();
-      if (index === 0) {
-        filter.type = 'lowshelf';
-      } else if (index === EQ_BAND_FREQS.length - 1) {
-        filter.type = 'highshelf';
-      } else {
-        filter.type = 'peaking';
-        filter.Q.value = 1.1;
-      }
-      filter.frequency.value = freq;
+      filter.type = 'peaking';
+      filter.frequency.value = 1000;
+      filter.Q.value = 1.1;
       filter.gain.value = 0;
       return filter;
     });
@@ -50,7 +45,7 @@ export class WebAudioDspChain {
     this.limiter.attack.value = 0.003;
     this.limiter.release.value = 0.15;
 
-    // Connect chain: input -> hpf -> lpf -> eq[0..4] -> limiter -> destination
+    // Connect chain: input -> hpf -> lpf -> eq[0..7] -> limiter -> destination
     this.input.connect(this.hpf);
     this.hpf.connect(this.lpf);
     let prev: AudioNode = this.lpf;
@@ -72,8 +67,8 @@ export class WebAudioDspChain {
     if (!settings.enabled) {
       this.hpf.frequency.setTargetAtTime(10, now, tau);
       this.lpf.frequency.setTargetAtTime(nyquistSafe, now, tau);
-      for (const band of this.eqFilters) {
-        band.gain.setTargetAtTime(0, now, tau);
+      for (const filter of this.eqFilters) {
+        filter.gain.setTargetAtTime(0, now, tau);
       }
       return;
     }
@@ -87,8 +82,18 @@ export class WebAudioDspChain {
     this.lpf.frequency.setTargetAtTime(lpfTarget, now, tau);
 
     for (let i = 0; i < this.eqFilters.length; i++) {
-      const gainDb = clamp(settings.bands[i] ?? 0, -12, 12);
-      this.eqFilters[i].gain.setTargetAtTime(gainDb, now, tau);
+      const filter = this.eqFilters[i];
+      const band = settings.bands[i];
+      if (band && band.enabled) {
+        if (filter.type !== band.type) {
+          filter.type = band.type;
+        }
+        filter.frequency.setTargetAtTime(clamp(band.freq, 20, nyquistSafe), now, tau);
+        filter.Q.setTargetAtTime(clamp(band.q, 0.3, 12), now, tau);
+        filter.gain.setTargetAtTime(clamp(band.gain, -12, 12), now, tau);
+      } else {
+        filter.gain.setTargetAtTime(0, now, tau);
+      }
     }
   }
 

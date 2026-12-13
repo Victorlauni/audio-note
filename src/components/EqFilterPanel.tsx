@@ -1,18 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookmarkPlus, Check, Power, RotateCcw, Save, X } from 'lucide-react';
+import { BookmarkPlus, Check, Plus, Power, RotateCcw, Save, Trash2, X } from 'lucide-react';
 import {
   EQ_MAX_DB,
   EQ_MIN_DB,
   computeRawEqCurve,
+  computeSingleBandCurve,
   dbToNormY,
   freqToNormX,
   normXToFreq,
   normYToDb,
 } from '../audio/eqMath';
 import {
-  EQ_BAND_FREQS,
-  EQ_BAND_LABELS,
+  MAX_EQ_BANDS,
+  cloneEqSettings,
   createDefaultEqSettings,
+  createEqBand,
+  type EqBand,
+  type EqBandType,
   type EqSettings,
 } from '../audio/eqPresets';
 import {
@@ -32,10 +36,10 @@ interface EqFilterPanelProps {
   onChange: (nextEq: EqSettings) => void;
 }
 
-type DragTarget =
+type NodeSelection =
   | { kind: 'hpf' }
   | { kind: 'lpf' }
-  | { kind: 'band'; index: number };
+  | { kind: 'band'; id: string };
 
 const GRAPH_GRID_FREQS: Array<[number, string]> = [
   [50, '50'],
@@ -49,30 +53,27 @@ const GRAPH_GRID_FREQS: Array<[number, string]> = [
 ];
 
 const GRAPH_GRID_DBS = [12, 6, 0, -6, -12] as const;
+const CANDIDATE_FREQS = [1000, 400, 3200, 160, 6000, 1400, 200, 10000];
 
 const PAD_LEFT = 34;
 const PAD_RIGHT = 14;
 const PAD_TOP = 14;
 const PAD_BOTTOM = 22;
 
-function hpfFreqToSlider(freq: number): number {
-  return clamp((Math.log(clamp(freq, 20, 1000) / 20) / Math.log(50)) * 100, 0, 100);
+function logToSlider(val: number, min: number, max: number): number {
+  return clamp((Math.log(clamp(val, min, max) / min) / Math.log(max / min)) * 100, 0, 100);
 }
 
-function sliderToHpfFreq(val: number): number {
-  return Math.round(20 * Math.pow(50, clamp(val, 0, 100) / 100));
-}
-
-function lpfFreqToSlider(freq: number): number {
-  return clamp((Math.log(clamp(freq, 1000, 20000) / 1000) / Math.log(20)) * 100, 0, 100);
-}
-
-function sliderToLpfFreq(val: number): number {
-  return Math.round(1000 * Math.pow(20, clamp(val, 0, 100) / 100));
+function sliderToLog(pos: number, min: number, max: number): number {
+  return min * Math.pow(max / min, clamp(pos, 0, 100) / 100);
 }
 
 function formatFreqShort(freq: number): string {
-  return freq >= 1000 ? `${(freq / 1000).toFixed(1).replace(/\.0$/, '')} kHz` : `${freq} Hz`;
+  if (freq >= 1000) {
+    const k = freq / 1000;
+    return `${k >= 10 ? k.toFixed(1).replace(/\.0$/, '') : k.toFixed(2).replace(/\.?0+$/, '')} kHz`;
+  }
+  return `${Math.round(freq)} Hz`;
 }
 
 function formatDb(db: number): string {
@@ -80,125 +81,38 @@ function formatDb(db: number): string {
   return `${db > 0 ? '+' : ''}${db.toFixed(1)} dB`;
 }
 
-interface VerticalBandFaderProps {
-  label: string;
-  db: number;
-  active: boolean;
-  onChange: (nextDb: number) => void;
-}
-
-function VerticalBandFader({ label, db, active, onChange }: VerticalBandFaderProps) {
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const draggingRef = useRef(false);
-
-  const clientYToDb = (clientY: number) => {
-    const el = trackRef.current;
-    if (!el) return db;
-    const rect = el.getBoundingClientRect();
-    const norm = clamp((clientY - rect.top) / Math.max(1, rect.height), 0, 1);
-    const rawDb = 12 - norm * 24;
-    return clamp(Math.round(rawDb * 2) / 2, -12, 12);
-  };
-
-  const thumbTopPct = ((12 - db) / 24) * 100;
-  const zeroPct = 50;
-  const fillTopPct = db >= 0 ? thumbTopPct : zeroPct;
-  const fillHeightPct = Math.abs(thumbTopPct - zeroPct);
-
-  return (
-    <div className="flex flex-col items-center gap-1.5 bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg px-2 py-2.5 select-none">
-      <span className="text-xs font-mono text-[var(--text-muted)]">{label}</span>
-
-      <div
-        ref={trackRef}
-        role="slider"
-        tabIndex={0}
-        aria-label={`${label} gain`}
-        aria-valuemin={-12}
-        aria-valuemax={12}
-        aria-valuenow={db}
-        onPointerDown={(e) => {
-          draggingRef.current = true;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          onChange(clientYToDb(e.clientY));
-        }}
-        onPointerMove={(e) => {
-          if (!draggingRef.current) return;
-          onChange(clientYToDb(e.clientY));
-        }}
-        onPointerUp={() => {
-          draggingRef.current = false;
-        }}
-        onPointerCancel={() => {
-          draggingRef.current = false;
-        }}
-        onDoubleClick={() => onChange(0)}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowUp' || e.key === 'ArrowRight') {
-            e.preventDefault();
-            onChange(clamp(db + 0.5, -12, 12));
-          } else if (e.key === 'ArrowDown' || e.key === 'ArrowLeft') {
-            e.preventDefault();
-            onChange(clamp(db - 0.5, -12, 12));
-          } else if (e.key === '0' || e.key === 'Home') {
-            e.preventDefault();
-            onChange(0);
-          }
-        }}
-        className="relative w-7 h-24 flex justify-center cursor-ns-resize touch-none focus:outline-none focus-visible:ring-1 focus-visible:ring-[var(--accent-primary)] rounded"
-        title="Drag vertically to adjust gain · Double-click to reset"
-      >
-        {/* Rail */}
-        <div className="w-1.5 h-full rounded-full bg-[var(--bg-card)] border border-[var(--border-subtle)] relative overflow-hidden">
-          {/* Center 0 dB line */}
-          <div className="absolute left-0 right-0 top-1/2 h-px bg-slate-500/60" />
-          {/* Active delta fill from 0 dB */}
-          {fillHeightPct > 0.5 && (
-            <div
-              style={{ top: `${fillTopPct}%`, height: `${fillHeightPct}%` }}
-              className={`absolute left-0 right-0 transition-[background-color] ${
-                active ? 'bg-[var(--accent-primary)]' : 'bg-slate-500/60'
-              }`}
-            />
-          )}
-        </div>
-
-        {/* Thumb Pill */}
-        <div
-          style={{ top: `calc(${thumbTopPct}% - 6px)` }}
-          className={`absolute w-5 h-3 rounded-sm border shadow-sm transition-colors ${
-            db !== 0 && active
-              ? 'bg-[var(--accent-primary)] border-sky-200'
-              : 'bg-[var(--bg-elevated)] border-slate-500'
-          }`}
-        />
-      </div>
-
-      <button
-        type="button"
-        onClick={() => onChange(0)}
-        className={`font-mono tabular-nums text-xs cursor-pointer hover:underline ${
-          db !== 0 && active
-            ? 'text-[var(--accent-primary)] font-semibold'
-            : 'text-[var(--text-muted)]'
-        }`}
-        title="Click to reset band to 0.0 dB"
-      >
-        {db > 0 ? `+${db.toFixed(1)}` : db.toFixed(1)}
-      </button>
-    </div>
-  );
+function selectionMatches(a: NodeSelection | null, b: NodeSelection): boolean {
+  if (!a || a.kind !== b.kind) return false;
+  return a.kind === 'band' && b.kind === 'band' ? a.id === b.id : true;
 }
 
 export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const dragTargetRef = useRef<DragTarget | null>(null);
+  const dragTargetRef = useRef<NodeSelection | null>(null);
+  const hoveredTargetRef = useRef<NodeSelection | null>(null);
 
   const [templates, setTemplates] = useState<EqTemplate[]>(() => loadEqTemplates());
-  const [hoveredTarget, setHoveredTarget] = useState<DragTarget | null>(null);
-  const [activeDragTarget, setActiveDragTarget] = useState<DragTarget | null>(null);
+  const [selectedNode, setSelectedNode] = useState<NodeSelection | null>(() =>
+    eq.bands[0] ? { kind: 'band', id: eq.bands[0].id } : { kind: 'hpf' },
+  );
+  const [hoveredNode, setHoveredNode] = useState<NodeSelection | null>(null);
+  const [draggingNode, setDraggingNode] = useState<NodeSelection | null>(null);
   const [isSavingNew, setIsSavingNew] = useState(false);
   const [newTemplateName, setNewTemplateName] = useState('');
+
+  hoveredTargetRef.current = hoveredNode;
+
+  // Keep selectedNode valid when bands are added/removed/switched via templates
+  useEffect(() => {
+    if (selectedNode?.kind === 'band') {
+      const exists = eq.bands.some((b) => b.id === selectedNode.id);
+      if (!exists) {
+        setSelectedNode(eq.bands[0] ? { kind: 'band', id: eq.bands[0].id } : null);
+      }
+    } else if (!selectedNode && eq.bands[0]) {
+      setSelectedNode({ kind: 'band', id: eq.bands[0].id });
+    }
+  }, [eq.bands, selectedNode]);
 
   const persistTemplates = useCallback((next: EqTemplate[]) => {
     setTemplates(next);
@@ -215,7 +129,6 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
     return !eqSettingsEqual(eq, activeTemplate.settings);
   }, [activeTemplate, eq]);
 
-  // Keep editable preset id when tweaking a saved template so "Update" stays available
   const resolvedEditPreset = useMemo(() => {
     if (eq.preset !== 'flat' && templates.some((t) => t.id === eq.preset)) {
       return eq.preset;
@@ -224,12 +137,15 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
   }, [eq.preset, templates]);
 
   const applyTemplate = (tpl: EqTemplate) => {
+    const cloned = cloneEqSettings(tpl.settings);
     onChange({
-      ...tpl.settings,
+      ...cloned,
       enabled: tpl.id === 'flat' ? false : true,
       preset: tpl.id,
-      bands: [...tpl.settings.bands],
     });
+    if (cloned.bands[0]) {
+      setSelectedNode({ kind: 'band', id: cloned.bands[0].id });
+    }
   };
 
   const handleSaveNewTemplate = (e: React.FormEvent) => {
@@ -237,9 +153,8 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
     const clean = newTemplateName.trim();
     if (!clean) return;
     const created = createCustomTemplate(clean, eq);
-    const next = [...templates, created];
-    persistTemplates(next);
-    onChange({ ...created.settings, bands: [...created.settings.bands] });
+    persistTemplates([...templates, created]);
+    onChange(cloneEqSettings(created.settings));
     setNewTemplateName('');
     setIsSavingNew(false);
   };
@@ -249,7 +164,7 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
     const next = updateTemplateSettings(templates, activeTemplate.id, eq);
     persistTemplates(next);
     onChange({
-      ...eq,
+      ...cloneEqSettings(eq),
       enabled: activeTemplate.id === 'flat' ? eq.enabled : true,
       preset: activeTemplate.id,
     });
@@ -264,25 +179,93 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
   };
 
   const handleRestoreDefaults = () => {
-    const next = resetDefaultEqTemplates(templates);
-    persistTemplates(next);
+    persistTemplates(resetDefaultEqTemplates(templates));
   };
 
   const updateBand = useCallback(
-    (index: number, db: number) => {
-      const nextBands: [number, number, number, number, number] = [...eq.bands];
-      nextBands[index] = clamp(Math.round(db * 2) / 2, -12, 12);
+    (bandId: string, patch: Partial<EqBand>, autoEnable = true) => {
       onChange({
         ...eq,
-        enabled: true,
+        enabled: autoEnable ? true : eq.enabled,
         preset: resolvedEditPreset,
-        bands: nextBands,
+        bands: eq.bands.map((b) =>
+          b.id === bandId
+            ? {
+                ...b,
+                ...patch,
+                freq: clamp(Math.round(patch.freq ?? b.freq), 20, 20000),
+                gain: clamp(Math.round((patch.gain ?? b.gain) * 2) / 2, -12, 12),
+                q: clamp(Math.round((patch.q ?? b.q) * 10) / 10, 0.3, 12),
+              }
+            : b,
+        ),
       });
     },
     [eq, onChange, resolvedEditPreset],
   );
 
-  // Draw EQ Frequency Response Graph
+  const addBand = useCallback(
+    (freq?: number, gain = 0) => {
+      if (eq.bands.length >= MAX_EQ_BANDS) return;
+      const chosenFreq =
+        freq ??
+        (CANDIDATE_FREQS.find((cf) =>
+          eq.bands.every((b) => Math.abs(Math.log2(b.freq / cf)) > 0.35),
+        ) ??
+          1000);
+      const newBand = createEqBand({
+        type: 'peaking',
+        freq: chosenFreq,
+        gain,
+        q: 1.4,
+        enabled: true,
+      });
+      onChange({
+        ...eq,
+        enabled: true,
+        preset: resolvedEditPreset,
+        bands: [...eq.bands, newBand],
+      });
+      setSelectedNode({ kind: 'band', id: newBand.id });
+    },
+    [eq, onChange, resolvedEditPreset],
+  );
+
+  const removeBand = useCallback(
+    (bandId: string) => {
+      const idx = eq.bands.findIndex((b) => b.id === bandId);
+      const remaining = eq.bands.filter((b) => b.id !== bandId);
+      onChange({
+        ...eq,
+        preset: resolvedEditPreset,
+        bands: remaining,
+      });
+      if (selectedNode?.kind === 'band' && selectedNode.id === bandId) {
+        const nextBand = remaining[Math.min(idx, remaining.length - 1)] ?? null;
+        setSelectedNode(nextBand ? { kind: 'band', id: nextBand.id } : null);
+      }
+    },
+    [eq, onChange, resolvedEditPreset, selectedNode],
+  );
+
+  // Mouse wheel over a hovered band node adjusts Q cleanly
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      const hovered = hoveredTargetRef.current;
+      if (!hovered || hovered.kind !== 'band') return;
+      const band = eq.bands.find((b) => b.id === hovered.id);
+      if (!band || band.type !== 'peaking') return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      updateBand(band.id, { q: band.q * factor });
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [eq.bands, updateBand]);
+
+  // Draw Interactive 2D Frequency Response Graph
   const drawGraph = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -317,11 +300,10 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
     const dbToY = (db: number) => PAD_TOP + dbToNormY(clamp(db, EQ_MIN_DB, EQ_MAX_DB)) * plotH;
     const zeroY = dbToY(0);
 
-    // Background
     ctx.fillStyle = bgApp;
     ctx.fillRect(0, 0, w, h);
 
-    // Subtle filter rolloff shaded regions
+    // Filter cut shaded zones
     if (eq.enabled && eq.hpfEnabled) {
       const hpfX = freqToX(eq.hpfFreq);
       ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
@@ -333,7 +315,7 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       ctx.fillRect(lpfX, PAD_TOP, Math.max(0, PAD_LEFT + plotW - lpfX), plotH);
     }
 
-    // Horizontal dB grid
+    // dB grid lines
     ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
@@ -347,11 +329,10 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       ctx.stroke();
 
       ctx.fillStyle = db === 0 ? textPrimary : textMuted;
-      const lbl = db > 0 ? `+${db}` : String(db);
-      ctx.fillText(lbl, PAD_LEFT - 6, y);
+      ctx.fillText(db > 0 ? `+${db}` : String(db), PAD_LEFT - 6, y);
     }
 
-    // Vertical log-frequency grid
+    // Log frequency grid lines
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     for (const [f, label] of GRAPH_GRID_FREQS) {
@@ -367,8 +348,7 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       ctx.fillText(label, x, PAD_TOP + plotH + 5);
     }
 
-    // Combined Frequency Response Curve
-    const numSamples = Math.max(120, Math.min(300, Math.round(plotW / 2)));
+    const numSamples = Math.max(140, Math.min(320, Math.round(plotW / 2)));
     const freqs: number[] = [];
     for (let i = 0; i <= numSamples; i++) {
       freqs.push(normXToFreq(i / numSamples));
@@ -380,12 +360,29 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
     ctx.rect(PAD_LEFT, PAD_TOP, plotW, plotH);
     ctx.clip();
 
+    // Draw selected individual band response fill so Q/type shape is clearly visible
+    if (eq.enabled && selectedNode?.kind === 'band') {
+      const selBand = eq.bands.find((b) => b.id === selectedNode.id);
+      if (selBand && selBand.enabled && Math.abs(selBand.gain) >= 0.1) {
+        const singleCurve = computeSingleBandCurve(selBand, freqs);
+        ctx.beginPath();
+        ctx.moveTo(freqToX(freqs[0]), zeroY);
+        for (let i = 0; i < freqs.length; i++) {
+          ctx.lineTo(freqToX(freqs[i]), dbToY(singleCurve[i]));
+        }
+        ctx.lineTo(freqToX(freqs[freqs.length - 1]), zeroY);
+        ctx.closePath();
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+        ctx.fill();
+      }
+    }
+
+    // Combined EQ Curve
     if (eq.enabled) {
-      // Translucent fill under/over 0 dB line
       const grad = ctx.createLinearGradient(0, PAD_TOP, 0, PAD_TOP + plotH);
-      grad.addColorStop(0, 'rgba(56, 189, 248, 0.28)');
-      grad.addColorStop(0.5, 'rgba(56, 189, 248, 0.08)');
-      grad.addColorStop(1, 'rgba(56, 189, 248, 0.24)');
+      grad.addColorStop(0, 'rgba(56, 189, 248, 0.24)');
+      grad.addColorStop(0.5, 'rgba(56, 189, 248, 0.05)');
+      grad.addColorStop(1, 'rgba(56, 189, 248, 0.2)');
 
       ctx.beginPath();
       ctx.moveTo(freqToX(freqs[0]), zeroY);
@@ -397,7 +394,6 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       ctx.fillStyle = grad;
       ctx.fill();
 
-      // Main EQ stroke
       ctx.beginPath();
       for (let i = 0; i < freqs.length; i++) {
         const x = freqToX(freqs[i]);
@@ -409,7 +405,6 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       ctx.lineWidth = 2.2;
       ctx.stroke();
     } else {
-      // Dimmed dashed preview when bypassed
       ctx.setLineDash([5, 5]);
       ctx.beginPath();
       for (let i = 0; i < freqs.length; i++) {
@@ -425,48 +420,51 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
     }
     ctx.restore();
 
-    // Helper for drawing interactive handles
-    const isTargetMatch = (a: DragTarget | null, b: DragTarget) => {
-      if (!a || a.kind !== b.kind) return false;
-      return a.kind === 'band' && b.kind === 'band' ? a.index === b.index : true;
-    };
-
     const drawNode = (
       x: number,
       y: number,
       color: string,
       isOn: boolean,
-      target: DragTarget,
-      label?: string,
+      target: NodeSelection,
+      label: string,
+      isFilter = false,
     ) => {
-      const highlighted =
-        isTargetMatch(activeDragTarget, target) || isTargetMatch(hoveredTarget, target);
+      const isSelected = selectionMatches(selectedNode, target);
+      const isActiveHover =
+        selectionMatches(draggingNode, target) || selectionMatches(hoveredNode, target);
 
-      if (highlighted) {
+      if (isSelected || isActiveHover) {
         ctx.beginPath();
-        ctx.arc(x, y, 10, 0, Math.PI * 2);
+        ctx.arc(x, y, isSelected ? 12 : 10, 0, Math.PI * 2);
         ctx.fillStyle = `${color}33`;
         ctx.fill();
       }
 
+      const radius = isFilter ? 6 : isSelected ? 9 : 8;
       ctx.beginPath();
-      ctx.arc(x, y, highlighted ? 6.5 : 5.5, 0, Math.PI * 2);
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
       ctx.fillStyle = isOn ? color : '#334155';
       ctx.fill();
-      ctx.lineWidth = 1.8;
-      ctx.strokeStyle = isOn ? '#f8fafc' : '#64748b';
+      ctx.lineWidth = isSelected ? 2 : 1.4;
+      ctx.strokeStyle = isSelected ? '#ffffff' : isOn ? '#e2e8f0' : '#64748b';
       ctx.stroke();
 
-      if (label) {
+      if (isFilter) {
         ctx.font = 'bold 12px ui-sans-serif, system-ui, sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'bottom';
         ctx.fillStyle = isOn ? color : textMuted;
         ctx.fillText(label, x, y - 9);
+      } else {
+        ctx.font = 'bold 12px ui-sans-serif, system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = isOn ? '#0b0f17' : textPrimary;
+        ctx.fillText(label, x, y + 0.5);
       }
     };
 
-    // Draw HPF & LPF handles along 0 dB line
+    // Draw HPF & LPF handles
     drawNode(
       freqToX(eq.hpfFreq),
       zeroY,
@@ -474,6 +472,7 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       eq.enabled && eq.hpfEnabled,
       { kind: 'hpf' },
       'HPF',
+      true,
     );
     drawNode(
       freqToX(eq.lpfFreq),
@@ -482,16 +481,24 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       eq.enabled && eq.lpfEnabled,
       { kind: 'lpf' },
       'LPF',
+      true,
     );
 
-    // Draw 5 EQ band handles
-    for (let i = 0; i < EQ_BAND_FREQS.length; i++) {
-      const bx = freqToX(EQ_BAND_FREQS[i]);
-      const by = dbToY(eq.bands[i] ?? 0);
-      drawNode(bx, by, accentPrimary, eq.enabled, { kind: 'band', index: i });
-    }
+    // Draw numbered parametric band handles
+    eq.bands.forEach((band, idx) => {
+      const bx = freqToX(band.freq);
+      const by = dbToY(band.gain);
+      drawNode(
+        bx,
+        by,
+        accentPrimary,
+        eq.enabled && band.enabled,
+        { kind: 'band', id: band.id },
+        String(idx + 1),
+        false,
+      );
+    });
 
-    // Bypassed indicator pill
     if (!eq.enabled) {
       ctx.font = 'bold 12px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'right';
@@ -499,7 +506,7 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       ctx.fillStyle = textMuted;
       ctx.fillText('BYPASSED', PAD_LEFT + plotW - 6, PAD_TOP + 4);
     }
-  }, [activeDragTarget, eq, hoveredTarget]);
+  }, [draggingNode, eq, hoveredNode, selectedNode]);
 
   useEffect(() => {
     drawGraph();
@@ -514,22 +521,22 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
   }, [drawGraph]);
 
   const getNodePositions = useCallback(
-    (rect: DOMRect): Array<{ target: DragTarget; x: number; y: number }> => {
+    (rect: DOMRect): Array<{ target: NodeSelection; x: number; y: number }> => {
       const plotW = Math.max(40, rect.width - PAD_LEFT - PAD_RIGHT);
       const plotH = Math.max(40, rect.height - PAD_TOP - PAD_BOTTOM);
       const freqToX = (f: number) => PAD_LEFT + freqToNormX(f) * plotW;
       const dbToY = (db: number) => PAD_TOP + dbToNormY(clamp(db, EQ_MIN_DB, EQ_MAX_DB)) * plotH;
       const zeroY = dbToY(0);
 
-      const nodes: Array<{ target: DragTarget; x: number; y: number }> = [
+      const nodes: Array<{ target: NodeSelection; x: number; y: number }> = [
         { target: { kind: 'hpf' }, x: freqToX(eq.hpfFreq), y: zeroY },
         { target: { kind: 'lpf' }, x: freqToX(eq.lpfFreq), y: zeroY },
       ];
-      for (let i = 0; i < EQ_BAND_FREQS.length; i++) {
+      for (const band of eq.bands) {
         nodes.push({
-          target: { kind: 'band', index: i },
-          x: freqToX(EQ_BAND_FREQS[i]),
-          y: dbToY(eq.bands[i] ?? 0),
+          target: { kind: 'band', id: band.id },
+          x: freqToX(band.freq),
+          y: dbToY(band.gain),
         });
       }
       return nodes;
@@ -538,14 +545,14 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
   );
 
   const findNearestNode = useCallback(
-    (clientX: number, clientY: number): DragTarget | null => {
+    (clientX: number, clientY: number): NodeSelection | null => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
       const rect = canvas.getBoundingClientRect();
       const x = clientX - rect.left;
       const y = clientY - rect.top;
 
-      let best: DragTarget | null = null;
+      let best: NodeSelection | null = null;
       let bestDistSq = 16 * 16;
       for (const node of getNodePositions(rect)) {
         const dx = x - node.x;
@@ -562,15 +569,15 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
   );
 
   const applyDragMove = useCallback(
-    (target: DragTarget, clientX: number, clientY: number) => {
+    (target: NodeSelection, clientX: number, clientY: number) => {
       const canvas = canvasRef.current;
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
       const plotW = Math.max(40, rect.width - PAD_LEFT - PAD_RIGHT);
       const plotH = Math.max(40, rect.height - PAD_TOP - PAD_BOTTOM);
+      const normX = clamp((clientX - rect.left - PAD_LEFT) / plotW, 0, 1);
 
       if (target.kind === 'hpf') {
-        const normX = clamp((clientX - rect.left - PAD_LEFT) / plotW, 0, 1);
         const freq = clamp(Math.round(normXToFreq(normX)), 20, 1000);
         onChange({
           ...eq,
@@ -580,7 +587,6 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
           hpfFreq: freq,
         });
       } else if (target.kind === 'lpf') {
-        const normX = clamp((clientX - rect.left - PAD_LEFT) / plotW, 0, 1);
         const freq = clamp(Math.round(normXToFreq(normX)), 1000, 20000);
         onChange({
           ...eq,
@@ -591,15 +597,16 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
         });
       } else {
         const normY = clamp((clientY - rect.top - PAD_TOP) / plotH, 0, 1);
-        const db = normYToDb(normY);
-        updateBand(target.index, db);
+        const freq = clamp(Math.round(normXToFreq(normX)), 20, 20000);
+        const gain = clamp(Math.round(normYToDb(normY) * 2) / 2, -12, 12);
+        updateBand(target.id, { freq, gain, enabled: true });
       }
     },
     [eq, onChange, resolvedEditPreset, updateBand],
   );
 
   const activeTooltip = useMemo(() => {
-    const target = activeDragTarget ?? hoveredTarget;
+    const target = draggingNode ?? hoveredNode;
     if (!target) return null;
     if (target.kind === 'hpf') {
       return `HPF · ${eq.hpfFreq} Hz ${eq.hpfEnabled ? '' : '(OFF)'}`.trim();
@@ -607,9 +614,18 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
     if (target.kind === 'lpf') {
       return `LPF · ${formatFreqShort(eq.lpfFreq)} ${eq.lpfEnabled ? '' : '(OFF)'}`.trim();
     }
-    const idx = target.index;
-    return `${EQ_BAND_LABELS[idx]} · ${formatDb(eq.bands[idx] ?? 0)}`;
-  }, [activeDragTarget, eq.bands, eq.hpfEnabled, eq.hpfFreq, eq.lpfEnabled, eq.lpfFreq, hoveredTarget]);
+    const idx = eq.bands.findIndex((b) => b.id === target.id);
+    if (idx === -1) return null;
+    const band = eq.bands[idx];
+    const qText = band.type === 'peaking' ? ` · Q ${band.q.toFixed(1)}` : '';
+    return `Band ${idx + 1} · ${formatFreqShort(band.freq)} · ${formatDb(band.gain)}${qText}`;
+  }, [draggingNode, eq.bands, eq.hpfEnabled, eq.hpfFreq, eq.lpfEnabled, eq.lpfFreq, hoveredNode]);
+
+  const selectedBandIndex =
+    selectedNode?.kind === 'band'
+      ? eq.bands.findIndex((b) => b.id === selectedNode.id)
+      : -1;
+  const selectedBand = selectedBandIndex >= 0 ? eq.bands[selectedBandIndex] : null;
 
   return (
     <div className="pt-3 border-t border-[var(--border-subtle)] space-y-3">
@@ -663,7 +679,9 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
                         handleDeleteTemplate(tpl.id);
                       }}
                       className={`pr-1.5 pl-0.5 py-1 cursor-pointer opacity-70 hover:opacity-100 ${
-                        isSelected ? 'text-slate-950' : 'text-[var(--text-muted)] hover:text-[var(--accent-danger)]'
+                        isSelected
+                          ? 'text-slate-950'
+                          : 'text-[var(--text-muted)] hover:text-[var(--accent-danger)]'
                       }`}
                       title={`Delete template "${tpl.name}"`}
                       aria-label={`Delete template ${tpl.name}`}
@@ -761,15 +779,16 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
         </div>
       </div>
 
-      {/* Interactive Frequency Response Graph */}
+      {/* Interactive 2D Frequency Response Graph */}
       <div className="relative rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] overflow-hidden">
         <canvas
           ref={canvasRef}
           onPointerDown={(e) => {
             const hit = findNearestNode(e.clientX, e.clientY);
             if (!hit) return;
+            setSelectedNode(hit);
             dragTargetRef.current = hit;
-            setActiveDragTarget(hit);
+            setDraggingNode(hit);
             e.currentTarget.setPointerCapture(e.pointerId);
           }}
           onPointerMove={(e) => {
@@ -777,155 +796,379 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
               applyDragMove(dragTargetRef.current, e.clientX, e.clientY);
               return;
             }
-            setHoveredTarget(findNearestNode(e.clientX, e.clientY));
+            setHoveredNode(findNearestNode(e.clientX, e.clientY));
           }}
           onPointerUp={() => {
             dragTargetRef.current = null;
-            setActiveDragTarget(null);
+            setDraggingNode(null);
           }}
           onPointerCancel={() => {
             dragTargetRef.current = null;
-            setActiveDragTarget(null);
+            setDraggingNode(null);
           }}
           onPointerLeave={() => {
-            if (!dragTargetRef.current) setHoveredTarget(null);
+            if (!dragTargetRef.current) setHoveredNode(null);
           }}
           onDoubleClick={(e) => {
             const hit = findNearestNode(e.clientX, e.clientY);
-            if (!hit) return;
-            if (hit.kind === 'hpf') {
-              onChange({
-                ...eq,
-                enabled: true,
-                preset: resolvedEditPreset,
-                hpfEnabled: !eq.hpfEnabled,
-              });
-            } else if (hit.kind === 'lpf') {
-              onChange({
-                ...eq,
-                enabled: true,
-                preset: resolvedEditPreset,
-                lpfEnabled: !eq.lpfEnabled,
-              });
-            } else {
-              updateBand(hit.index, 0);
+            if (hit) {
+              if (hit.kind === 'hpf') {
+                onChange({
+                  ...eq,
+                  enabled: true,
+                  preset: resolvedEditPreset,
+                  hpfEnabled: !eq.hpfEnabled,
+                });
+              } else if (hit.kind === 'lpf') {
+                onChange({
+                  ...eq,
+                  enabled: true,
+                  preset: resolvedEditPreset,
+                  lpfEnabled: !eq.lpfEnabled,
+                });
+              } else {
+                updateBand(hit.id, { gain: 0 });
+              }
+              return;
             }
+
+            // Double-click empty plot space to add a new peaking band
+            const canvas = canvasRef.current;
+            if (!canvas || eq.bands.length >= MAX_EQ_BANDS) return;
+            const rect = canvas.getBoundingClientRect();
+            const plotW = Math.max(40, rect.width - PAD_LEFT - PAD_RIGHT);
+            const plotH = Math.max(40, rect.height - PAD_TOP - PAD_BOTTOM);
+            const normX = clamp((e.clientX - rect.left - PAD_LEFT) / plotW, 0, 1);
+            const normY = clamp((e.clientY - rect.top - PAD_TOP) / plotH, 0, 1);
+            const freq = clamp(Math.round(normXToFreq(normX)), 20, 20000);
+            const gain = clamp(Math.round(normYToDb(normY) * 2) / 2, -12, 12);
+            addBand(freq, gain);
           }}
-          className={`w-full h-44 sm:h-48 block touch-none ${
-            activeDragTarget || hoveredTarget ? 'cursor-grab' : 'cursor-crosshair'
+          className={`w-full h-48 sm:h-52 block touch-none ${
+            draggingNode || hoveredNode ? 'cursor-grab' : 'cursor-crosshair'
           }`}
-          aria-label="Interactive EQ frequency response graph"
+          aria-label="Interactive 2D parametric EQ graph"
         />
         {activeTooltip && (
           <div className="pointer-events-none absolute top-2 left-10 px-2 py-0.5 rounded bg-[var(--bg-card)]/95 border border-[var(--border-subtle)] font-mono tabular-nums text-xs text-[var(--text-primary)] shadow">
             {activeTooltip}
           </div>
         )}
+        <div className="pointer-events-none absolute bottom-6 right-3 hidden sm:block text-xs text-[var(--text-muted)]/75">
+          Drag 2D · Scroll Q · Dbl-click to add
+        </div>
       </div>
 
-      {/* Compact 7-Column Control Strip: HPF | 5 Vertical Band Faders | LPF */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2">
-        {/* HPF Column */}
-        <div className="flex flex-col justify-between gap-2 bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg p-2.5">
-          <div className="flex items-center justify-between gap-1 text-xs">
+      {/* Band & Filter Selector Strip */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setSelectedNode({ kind: 'hpf' })}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono border transition cursor-pointer ${
+            selectedNode?.kind === 'hpf'
+              ? 'bg-[var(--accent-loop)] text-slate-950 border-transparent font-semibold'
+              : eq.hpfEnabled && eq.enabled
+                ? 'bg-[var(--bg-app)] text-[var(--accent-loop)] border-amber-500/40'
+                : 'bg-[var(--bg-app)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+          }`}
+        >
+          <span>HPF</span>
+          <span>{eq.hpfEnabled ? `${eq.hpfFreq}Hz` : 'OFF'}</span>
+        </button>
+
+        {eq.bands.map((band, idx) => {
+          const isSel = selectedNode?.kind === 'band' && selectedNode.id === band.id;
+          return (
             <button
+              key={band.id}
               type="button"
-              onClick={() =>
-                onChange({
-                  ...eq,
-                  enabled: true,
-                  preset: resolvedEditPreset,
-                  hpfEnabled: !eq.hpfEnabled,
-                })
-              }
-              className={`px-2 py-0.5 rounded font-semibold border cursor-pointer ${
-                eq.hpfEnabled && eq.enabled
-                  ? 'bg-[var(--accent-loop)] text-slate-950 border-transparent'
-                  : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+              onClick={() => setSelectedNode({ kind: 'band', id: band.id })}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono border transition cursor-pointer ${
+                isSel
+                  ? 'bg-[var(--accent-primary)] text-slate-950 border-transparent font-semibold'
+                  : band.enabled
+                    ? 'bg-[var(--bg-app)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:border-[var(--accent-primary)]'
+                    : 'bg-[var(--bg-app)] text-[var(--text-muted)] border-[var(--border-subtle)] opacity-60'
               }`}
             >
-              HPF {eq.hpfEnabled ? 'ON' : 'OFF'}
+              <span>{idx + 1}</span>
+              <span>·</span>
+              <span>{formatFreqShort(band.freq)}</span>
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          disabled={eq.bands.length >= MAX_EQ_BANDS}
+          onClick={() => addBand()}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-[var(--bg-elevated)] text-[var(--accent-primary)] border border-[var(--border-subtle)] hover:border-[var(--accent-primary)] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+          title={`Add parametric EQ band (up to ${MAX_EQ_BANDS})`}
+        >
+          <Plus className="w-3.5 h-3.5" />
+          <span>
+            Band ({eq.bands.length}/{MAX_EQ_BANDS})
+          </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setSelectedNode({ kind: 'lpf' })}
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-mono border transition cursor-pointer ${
+            selectedNode?.kind === 'lpf'
+              ? 'bg-[var(--accent-loop)] text-slate-950 border-transparent font-semibold'
+              : eq.lpfEnabled && eq.enabled
+                ? 'bg-[var(--bg-app)] text-[var(--accent-loop)] border-amber-500/40'
+                : 'bg-[var(--bg-app)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+          }`}
+        >
+          <span>LPF</span>
+          <span>{eq.lpfEnabled ? formatFreqShort(eq.lpfFreq) : 'OFF'}</span>
+        </button>
+      </div>
+
+      {/* Selected Node Precision Inspector */}
+      {selectedBand ? (
+        <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg p-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                Band {selectedBandIndex + 1}
+              </span>
+
+              <button
+                type="button"
+                onClick={() => updateBand(selectedBand.id, { enabled: !selectedBand.enabled })}
+                className={`px-2 py-0.5 rounded text-xs font-medium border cursor-pointer ${
+                  selectedBand.enabled
+                    ? 'bg-[var(--accent-pin)] text-slate-950 border-transparent font-semibold'
+                    : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+                }`}
+              >
+                {selectedBand.enabled ? 'ON' : 'OFF'}
+              </button>
+
+              <div className="inline-flex rounded-md border border-[var(--border-subtle)] overflow-hidden bg-[var(--bg-card)]">
+                {(
+                  [
+                    ['peaking', 'Peak'],
+                    ['lowshelf', 'Low Shelf'],
+                    ['highshelf', 'High Shelf'],
+                  ] as Array<[EqBandType, string]>
+                ).map(([typeVal, label]) => {
+                  const active = selectedBand.type === typeVal;
+                  return (
+                    <button
+                      key={typeVal}
+                      type="button"
+                      onClick={() => updateBand(selectedBand.id, { type: typeVal })}
+                      className={`px-2 py-0.5 text-xs font-medium cursor-pointer ${
+                        active
+                          ? 'bg-[var(--accent-primary)] text-slate-950 font-semibold'
+                          : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => removeBand(selectedBand.id)}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-[var(--accent-danger)] bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-red-500/60 cursor-pointer"
+              title="Remove this band"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Remove</span>
             </button>
           </div>
-          <div className="text-center font-mono tabular-nums text-xs text-[var(--text-primary)]">
-            {eq.hpfFreq} Hz
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {/* Frequency Slider (Log 20..20000 Hz) */}
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[var(--text-muted)]">Frequency</span>
+                <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                  {formatFreqShort(selectedBand.freq)}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={0.25}
+                value={logToSlider(selectedBand.freq, 20, 20000)}
+                onChange={(e) =>
+                  updateBand(selectedBand.id, {
+                    freq: Math.round(sliderToLog(Number(e.target.value), 20, 20000)),
+                    enabled: true,
+                  })
+                }
+                className="w-full accent-[var(--accent-primary)] cursor-pointer"
+                aria-label="Band frequency"
+              />
+            </label>
+
+            {/* Gain Slider (-12..+12 dB) */}
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[var(--text-muted)]">Gain</span>
+                <button
+                  type="button"
+                  onClick={() => updateBand(selectedBand.id, { gain: 0 })}
+                  className="font-mono tabular-nums text-[var(--text-primary)] hover:text-[var(--accent-primary)] cursor-pointer"
+                  title="Click to zero gain"
+                >
+                  {formatDb(selectedBand.gain)}
+                </button>
+              </div>
+              <input
+                type="range"
+                min={-12}
+                max={12}
+                step={0.5}
+                value={selectedBand.gain}
+                onChange={(e) =>
+                  updateBand(selectedBand.id, {
+                    gain: Number(e.target.value),
+                    enabled: true,
+                  })
+                }
+                className="w-full accent-[var(--accent-primary)] cursor-pointer"
+                aria-label="Band gain"
+              />
+            </div>
+
+            {/* Q Slider (Log 0.3..12.0) */}
+            <label className="space-y-1">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[var(--text-muted)]">Q (Width)</span>
+                <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                  {selectedBand.type === 'peaking' ? selectedBand.q.toFixed(1) : 'Shelf'}
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={0.5}
+                disabled={selectedBand.type !== 'peaking'}
+                value={logToSlider(selectedBand.q, 0.3, 12)}
+                onChange={(e) =>
+                  updateBand(selectedBand.id, {
+                    q: Number(sliderToLog(Number(e.target.value), 0.3, 12).toFixed(1)),
+                    enabled: true,
+                  })
+                }
+                className="w-full accent-[var(--accent-primary)] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                aria-label="Band Q bandwidth"
+              />
+            </label>
+          </div>
+        </div>
+      ) : selectedNode?.kind === 'hpf' ? (
+        <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">High-Pass Filter</span>
+              <button
+                type="button"
+                onClick={() =>
+                  onChange({
+                    ...eq,
+                    enabled: true,
+                    preset: resolvedEditPreset,
+                    hpfEnabled: !eq.hpfEnabled,
+                  })
+                }
+                className={`px-2 py-0.5 rounded font-semibold border cursor-pointer ${
+                  eq.hpfEnabled && eq.enabled
+                    ? 'bg-[var(--accent-loop)] text-slate-950 border-transparent'
+                    : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+                }`}
+              >
+                {eq.hpfEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <span className="font-mono tabular-nums text-[var(--text-primary)]">
+              {eq.hpfFreq} Hz
+            </span>
           </div>
           <input
             type="range"
             min={0}
             max={100}
             step={0.5}
-            value={hpfFreqToSlider(eq.hpfFreq)}
+            value={logToSlider(eq.hpfFreq, 20, 1000)}
             onChange={(e) =>
               onChange({
                 ...eq,
                 enabled: true,
                 preset: resolvedEditPreset,
                 hpfEnabled: true,
-                hpfFreq: sliderToHpfFreq(Number(e.target.value)),
+                hpfFreq: Math.round(sliderToLog(Number(e.target.value), 20, 1000)),
               })
             }
             className="w-full accent-[var(--accent-loop)] cursor-pointer"
             aria-label="High-pass filter frequency"
           />
         </div>
-
-        {/* 5 Vertical EQ Band Faders */}
-        {EQ_BAND_LABELS.map((label, idx) => (
-          <VerticalBandFader
-            key={label}
-            label={label}
-            db={eq.bands[idx] ?? 0}
-            active={eq.enabled}
-            onChange={(nextDb) => updateBand(idx, nextDb)}
-          />
-        ))}
-
-        {/* LPF Column */}
-        <div className="flex flex-col justify-between gap-2 bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg p-2.5 col-span-2 sm:col-span-2 lg:col-span-1">
-          <div className="flex items-center justify-between gap-1 text-xs">
-            <button
-              type="button"
-              onClick={() =>
-                onChange({
-                  ...eq,
-                  enabled: true,
-                  preset: resolvedEditPreset,
-                  lpfEnabled: !eq.lpfEnabled,
-                })
-              }
-              className={`px-2 py-0.5 rounded font-semibold border cursor-pointer ${
-                eq.lpfEnabled && eq.enabled
-                  ? 'bg-[var(--accent-loop)] text-slate-950 border-transparent'
-                  : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-subtle)]'
-              }`}
-            >
-              LPF {eq.lpfEnabled ? 'ON' : 'OFF'}
-            </button>
-          </div>
-          <div className="text-center font-mono tabular-nums text-xs text-[var(--text-primary)]">
-            {formatFreqShort(eq.lpfFreq)}
+      ) : selectedNode?.kind === 'lpf' ? (
+        <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">Low-Pass Filter</span>
+              <button
+                type="button"
+                onClick={() =>
+                  onChange({
+                    ...eq,
+                    enabled: true,
+                    preset: resolvedEditPreset,
+                    lpfEnabled: !eq.lpfEnabled,
+                  })
+                }
+                className={`px-2 py-0.5 rounded font-semibold border cursor-pointer ${
+                  eq.lpfEnabled && eq.enabled
+                    ? 'bg-[var(--accent-loop)] text-slate-950 border-transparent'
+                    : 'bg-[var(--bg-card)] text-[var(--text-muted)] border-[var(--border-subtle)]'
+                }`}
+              >
+                {eq.lpfEnabled ? 'ON' : 'OFF'}
+              </button>
+            </div>
+            <span className="font-mono tabular-nums text-[var(--text-primary)]">
+              {formatFreqShort(eq.lpfFreq)}
+            </span>
           </div>
           <input
             type="range"
             min={0}
             max={100}
             step={0.5}
-            value={lpfFreqToSlider(eq.lpfFreq)}
+            value={logToSlider(eq.lpfFreq, 1000, 20000)}
             onChange={(e) =>
               onChange({
                 ...eq,
                 enabled: true,
                 preset: resolvedEditPreset,
                 lpfEnabled: true,
-                lpfFreq: sliderToLpfFreq(Number(e.target.value)),
+                lpfFreq: Math.round(sliderToLog(Number(e.target.value), 1000, 20000)),
               })
             }
             className="w-full accent-[var(--accent-loop)] cursor-pointer"
             aria-label="Low-pass filter frequency"
           />
         </div>
-      </div>
+      ) : (
+        <div className="bg-[var(--bg-app)] border border-dashed border-[var(--border-subtle)] rounded-lg p-3 text-center text-xs text-[var(--text-muted)]">
+          No EQ bands active. Double-click the graph or click{' '}
+          <span className="font-semibold text-[var(--accent-primary)]">+ Band</span> to add one.
+        </div>
+      )}
     </div>
   );
 }
