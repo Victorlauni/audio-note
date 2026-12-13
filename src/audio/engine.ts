@@ -355,7 +355,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
           document.baseURI,
         ).href;
         const stretchPromise = SignalsmithStretch(graph.ctx, {
-          numberOfInputs: 0,
+          numberOfInputs: 1,
           numberOfOutputs: 1,
           outputChannelCount: [2],
         });
@@ -379,6 +379,9 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
           transferChannels.map((ch) => ch.buffer),
         );
 
+        stretchNode.onprocessorerror = (ev) => {
+          console.error('[EarLab] WASM AudioWorklet error:', ev);
+        };
         stretchNode.connect(graph.dspChain.input);
         this.stretchNode = stretchNode;
         this.stretchMode = 'wasm';
