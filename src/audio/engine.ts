@@ -1,8 +1,16 @@
 import SignalsmithStretch, { type StretchNode } from 'signalsmith-stretch';
 import type { LoopRegion } from '../types/project';
+import {
+  createDefaultStemMixerState,
+  getEffectiveStemGains,
+  isUnityStemMix,
+  type StemMixerState,
+  type StoredProjectStems,
+} from '../types/stems';
 import { clamp } from '../utils/time';
 import { WebAudioDspChain } from './dspChain';
 import { createDefaultEqSettings, type EqSettings } from './eqPresets';
+import { mixStemsIntoBaseBuffer } from './stemMixer';
 import { DEFAULT_BAR_COUNT, downsampleChannelData } from './waveform';
 
 /** Track identifier reserved for future multi-stem AI separation (e.g. vocals, guitar, bass, drums). */
@@ -48,6 +56,9 @@ export interface AudioEngineInterface {
   hasVideo(): boolean;
   getStretchMode(): StretchMode;
   getMediaElement(): HTMLVideoElement | null;
+  getOriginalPcm(): { left: Float32Array; right: Float32Array; sampleRate: number } | null;
+  setStemBuffers(stems: StoredProjectStems | null, mixer?: StemMixerState): Promise<void>;
+  applyStemMixer(mixer: StemMixerState): Promise<void>;
   destroy(): void;
 }
 
@@ -75,6 +86,13 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   private wasmAnchorInputTime = 0;
   private wasmAnchorCtxTime = 0;
   private loadSequence = 0;
+
+  private originalChannels: [Float32Array, Float32Array] | null = null;
+  private decodedSampleRate = 44100;
+  private activeStems: StoredProjectStems | null = null;
+  private stemMixer: StemMixerState = createDefaultStemMixerState();
+  private usingStemBuffer = false;
+  private stemSwapSeq = 0;
 
   private rafId: number | null = null;
   private callbacks: AudioEngineCallbacks;
@@ -348,6 +366,13 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
         for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
           channels.push(audioBuffer.getChannelData(c));
         }
+        const ch0 = channels[0] ?? new Float32Array(0);
+        const ch1 = channels[1] ?? ch0;
+        this.originalChannels = [new Float32Array(ch0), new Float32Array(ch1)];
+        this.decodedSampleRate = audioBuffer.sampleRate;
+        this.activeStems = null;
+        this.stemMixer = createDefaultStemMixerState();
+        this.usingStemBuffer = false;
         const decodedPeaks = downsampleChannelData(channels, DEFAULT_BAR_COUNT);
 
         SignalsmithStretch.moduleUrl = new URL(
@@ -442,9 +467,13 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
 
   unload(): void {
     this.loadSequence++;
+    this.stemSwapSeq++;
     this.pause();
     this.stopMonitor();
     this.teardownStretchNode();
+    this.originalChannels = null;
+    this.activeStems = null;
+    this.usingStemBuffer = false;
     this.wasmDuration = 0;
     this.wasmPlaying = false;
     this.wasmAnchorInputTime = 0;
@@ -612,6 +641,70 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
 
   getMediaElement(): HTMLVideoElement | null {
     return this.mediaEl;
+  }
+
+  getOriginalPcm(): { left: Float32Array; right: Float32Array; sampleRate: number } | null {
+    if (!this.originalChannels) return null;
+    return {
+      left: this.originalChannels[0],
+      right: this.originalChannels[1],
+      sampleRate: this.decodedSampleRate,
+    };
+  }
+
+  async setStemBuffers(
+    stems: StoredProjectStems | null,
+    mixer?: StemMixerState,
+  ): Promise<void> {
+    this.activeStems = stems;
+    if (mixer) {
+      this.stemMixer = mixer;
+    }
+    await this.applyStemMixer(this.stemMixer);
+  }
+
+  async applyStemMixer(mixer: StemMixerState): Promise<void> {
+    this.stemMixer = mixer;
+    if (
+      !this.stretchNode ||
+      this.stretchMode !== 'wasm' ||
+      !this.originalChannels
+    ) {
+      return;
+    }
+
+    const gains = getEffectiveStemGains(mixer);
+    const shouldUseOriginal = !this.activeStems || isUnityStemMix(gains);
+    if (shouldUseOriginal && !this.usingStemBuffer) {
+      return;
+    }
+
+    const swapSeq = ++this.stemSwapSeq;
+    const [bufL, bufR]: [Float32Array, Float32Array] = shouldUseOriginal
+      ? [
+          new Float32Array(this.originalChannels[0]),
+          new Float32Array(this.originalChannels[1]),
+        ]
+      : mixStemsIntoBaseBuffer(
+          this.originalChannels,
+          this.activeStems!,
+          gains,
+          this.decodedSampleRate,
+        );
+
+    const wasPlaying = this.wasmPlaying;
+    const playhead = this.getWasmPlayhead();
+
+    this.stretchNode.dropBuffers();
+    await this.stretchNode.addBuffers([bufL, bufR], [bufL.buffer, bufR.buffer]);
+
+    if (swapSeq !== this.stemSwapSeq || !this.stretchNode) {
+      return;
+    }
+
+    this.usingStemBuffer = !shouldUseOriginal;
+    this.commitWasmAnchor(playhead, wasPlaying);
+    this.syncWasmSchedule(wasPlaying, playhead);
   }
 
   destroy(): void {

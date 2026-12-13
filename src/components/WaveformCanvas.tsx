@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Crosshair, Minus, Plus, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { computeTimelineBars } from '../audio/waveform';
 import type { LoopRegion, TimestampLabel } from '../types/project';
+import type { StemScope, WaveformSource } from '../types/stems';
 import { clamp, formatBytes, formatTime } from '../utils/time';
 
 interface WaveformCanvasProps {
@@ -16,8 +17,16 @@ interface WaveformCanvasProps {
   isDecodingWaveform: boolean;
   eqEnabled: boolean;
   isEqOpen: boolean;
+  stemsAvailable?: boolean;
+  isStemsOpen?: boolean;
+  waveformSource?: WaveformSource;
+  stemScope?: StemScope;
+  stemRangeStart?: number;
+  stemRangeEnd?: number;
   disabled?: boolean;
   onToggleEq: () => void;
+  onToggleStems?: () => void;
+  onChangeWaveformSource?: (source: WaveformSource) => void;
   onSeek: (time: number) => void;
   onUpdateLoop: (nextLoop: LoopRegion) => void;
 }
@@ -46,8 +55,16 @@ export function WaveformCanvas({
   isDecodingWaveform,
   eqEnabled,
   isEqOpen,
+  stemsAvailable = false,
+  isStemsOpen = false,
+  waveformSource = 'full',
+  stemScope,
+  stemRangeStart,
+  stemRangeEnd,
   disabled = false,
   onToggleEq,
+  onToggleStems,
+  onChangeWaveformSource,
   onSeek,
   onUpdateLoop,
 }: WaveformCanvasProps) {
@@ -185,17 +202,38 @@ export function WaveformCanvas({
       ctx.restore();
     }
 
+    // Separated Loop Stems Bracket
+    if (
+      stemsAvailable &&
+      stemScope === 'loop' &&
+      stemRangeStart !== undefined &&
+      stemRangeEnd !== undefined &&
+      stemRangeEnd > stemRangeStart
+    ) {
+      const sx = timeToX(stemRangeStart);
+      const ex = timeToX(stemRangeEnd);
+      if (ex > 0 && sx < w) {
+        ctx.save();
+        ctx.fillStyle = accentLoop;
+        ctx.globalAlpha = 0.25;
+        ctx.fillRect(Math.max(0, sx), RULER_HEIGHT, Math.min(w, ex) - Math.max(0, sx), 3);
+        ctx.restore();
+      }
+    }
+
     // Timeline-Anchored Waveform Bars (zero shimmer when panning)
     const sourcePeaks = peaks.length > 0 ? peaks : [0.2];
     const { bars, barWidthPx } = computeTimelineBars(sourcePeaks, safeDur, start, end, w, 4);
     const centerY = waveTop + waveH / 2;
+    const playedBarColor =
+      waveformSource === 'guitar' && stemsAvailable ? accentLoop : accentPrimary;
 
     for (const bar of bars) {
       const x = timeToX(bar.time) - barWidthPx / 2;
       if (x + barWidthPx < 0 || x > w) continue;
       const barH = Math.max(4, bar.amp * waveH * 0.9);
       const isPlayed = bar.time <= currentTime && duration > 0;
-      ctx.fillStyle = isPlayed ? accentPrimary : '#334155';
+      ctx.fillStyle = isPlayed ? playedBarColor : '#334155';
       ctx.fillRect(x, centerY - barH / 2, barWidthPx, barH);
     }
 
@@ -260,7 +298,19 @@ export function WaveformCanvas({
       ctx.closePath();
       ctx.fill();
     }
-  }, [peaks, duration, currentTime, loop, labels, windowRange]);
+  }, [
+    peaks,
+    duration,
+    currentTime,
+    loop,
+    labels,
+    windowRange,
+    stemsAvailable,
+    waveformSource,
+    stemScope,
+    stemRangeStart,
+    stemRangeEnd,
+  ]);
 
   useEffect(() => {
     draw();
@@ -377,16 +427,60 @@ export function WaveformCanvas({
             </span>
           )}
 
-          <span
-            className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[var(--bg-app)] border border-[var(--border-subtle)] text-[var(--text-muted)] opacity-75"
-            title="Planned for v2 via WebAssembly / WebGPU"
-          >
-            <Sparkles className="w-3 h-3" />
-            <span>Stems (AI WASM — Future)</span>
-          </span>
+          {stemsAvailable && onChangeWaveformSource && (
+            <div className="inline-flex items-center gap-0.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)] p-0.5">
+              <span className="px-1.5 text-[11px] text-[var(--text-muted)]">Wave</span>
+              {(
+                [
+                  ['full', 'Full Mix'],
+                  ['guitar', 'Guitar'],
+                  ['active', 'Active Mix'],
+                ] as const
+              ).map(([src, label]) => (
+                <button
+                  key={src}
+                  type="button"
+                  onClick={() => onChangeWaveformSource(src)}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                    waveformSource === src
+                      ? src === 'guitar'
+                        ? 'bg-[var(--accent-loop)] text-slate-950 font-semibold'
+                        : 'bg-[var(--accent-primary)] text-slate-950 font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Stems (AI) Toggle */}
+          {onToggleStems && (
+            <button
+              type="button"
+              onClick={onToggleStems}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                isStemsOpen
+                  ? 'bg-[var(--accent-loop)] text-slate-950 border-transparent font-semibold'
+                  : 'bg-[var(--bg-app)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:border-slate-500'
+              }`}
+              title="Toggle AI 6-stem separation & guitar mixer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Stems (AI)</span>
+              {stemsAvailable && (
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isStemsOpen ? 'bg-slate-950' : 'bg-[var(--accent-pin)]'
+                  }`}
+                />
+              )}
+            </button>
+          )}
+
           {/* EQ & Filter Toggle */}
           <button
             type="button"

@@ -1,25 +1,50 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, FileAudio, FolderOpen, Upload } from 'lucide-react';
 import { HtmlMediaAudioEngine, type StretchMode } from './audio/engine';
 import { sanitizeEqSettings, type EqSettings } from './audio/eqPresets';
-import { extractWaveformPeaks, generateFallbackPeaks } from './audio/waveform';
+import { mixStemsIntoBaseBuffer } from './audio/stemMixer';
+import {
+  StemsCancelledError,
+  StemsRunner,
+  detectWebGpuSupport,
+  type WebGpuSupportInfo,
+} from './audio/stemsRunner';
+import {
+  DEFAULT_BAR_COUNT,
+  downsampleChannelData,
+  extractWaveformPeaks,
+  generateFallbackPeaks,
+} from './audio/waveform';
+import { downloadStemWav } from './audio/wavExport';
 import { EqFilterPanel } from './components/EqFilterPanel';
 import { GlobalMemoPanel } from './components/GlobalMemoPanel';
 import { Header, type SaveStatus } from './components/Header';
 import { Modals, type ActiveModalType } from './components/Modals';
 import { ProjectsDrawer } from './components/ProjectsDrawer';
+import { StemsPanel } from './components/StemsPanel';
 import { TimestampLabelsPanel } from './components/TimestampLabelsPanel';
 import { TransportBar } from './components/TransportBar';
 import { WaveformCanvas } from './components/WaveformCanvas';
 import {
   clearAllData,
   deleteProject,
+  deleteProjectStems,
   getProjectMedia,
+  getProjectStems,
   getTotalMediaBytes,
+  getTotalStemBytes,
   listProjects,
   saveProject,
   saveProjectMedia,
+  saveProjectStems,
 } from './storage/db';
+import {
+  clearCachedModels,
+  getAllCachedModelsInfo,
+  getPreferredModelPrecision,
+  setPreferredModelPrecision,
+  type CachedModelInfo,
+} from './storage/opfsModelCache';
 import {
   PROJECT_SCHEMA_VERSION,
   createDefaultEqSettings,
@@ -29,6 +54,18 @@ import {
   type ProjectRecord,
   type SongMemo,
 } from './types/project';
+import {
+  createDefaultStemMixerState,
+  getEffectiveStemGains,
+  isUnityStemMix,
+  type StemId,
+  type StemMixerState,
+  type StemModelPrecision,
+  type StemScope,
+  type StemSeparationProgress,
+  type StoredProjectStems,
+  type WaveformSource,
+} from './types/stems';
 import { computeFileFingerprint } from './utils/fingerprint';
 import { downloadProjectJson, parseImportedProjectJson } from './utils/projectJson';
 import {
@@ -48,9 +85,39 @@ function normalizeProjectRecord(proj: ProjectRecord): ProjectRecord {
   };
 }
 
+function overlayLoopPeaks(
+  basePeaks: number[],
+  loopPeaks: number[],
+  duration: number,
+  rangeStart: number,
+  rangeEnd: number,
+): number[] {
+  if (
+    basePeaks.length === 0 ||
+    loopPeaks.length === 0 ||
+    duration <= 0 ||
+    rangeEnd <= rangeStart
+  ) {
+    return basePeaks;
+  }
+  const out = [...basePeaks];
+  const n = out.length;
+  for (let i = 0; i < n; i++) {
+    const t = ((i + 0.5) / n) * duration;
+    if (t >= rangeStart && t <= rangeEnd) {
+      const frac = clamp((t - rangeStart) / (rangeEnd - rangeStart), 0, 1);
+      const srcIdx = Math.min(loopPeaks.length - 1, Math.floor(frac * loopPeaks.length));
+      out[i] = loopPeaks[srcIdx];
+    }
+  }
+  return out;
+}
+
 export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const engineRef = useRef<HtmlMediaAudioEngine | null>(null);
+  const stemsRunnerRef = useRef<StemsRunner | null>(null);
+  const mixerThrottleRef = useRef<number | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const emptyFileInputRef = useRef<HTMLInputElement | null>(null);
   const autosaveTimerRef = useRef<number | null>(null);
@@ -70,9 +137,34 @@ export default function App() {
   const [showVideo, setShowVideo] = useState(false);
   const [stretchMode, setStretchMode] = useState<StretchMode>('native');
   const [isEqOpen, setIsEqOpen] = useState(false);
+  const [isStemsOpen, setIsStemsOpen] = useState(false);
   const [isDecodingWaveform, setIsDecodingWaveform] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [totalStorageBytes, setTotalStorageBytes] = useState(0);
+
+  // Stems state
+  const [projectStems, setProjectStems] = useState<StoredProjectStems | null>(null);
+  const [stemMixer, setStemMixer] = useState<StemMixerState>(() =>
+    createDefaultStemMixerState(),
+  );
+  const [appliedStemMixer, setAppliedStemMixer] = useState<StemMixerState>(() =>
+    createDefaultStemMixerState(),
+  );
+  const [stemPrecision, setStemPrecision] = useState<StemModelPrecision>(() =>
+    getPreferredModelPrecision(),
+  );
+  const [cachedModels, setCachedModels] = useState<
+    Record<StemModelPrecision, CachedModelInfo>
+  >({
+    fp16: { precision: 'fp16', cached: false, bytes: 0 },
+    fp32: { precision: 'fp32', cached: false, bytes: 0 },
+  });
+  const [webGpuSupport, setWebGpuSupport] = useState<WebGpuSupportInfo>({
+    supported: false,
+  });
+  const [stemProgress, setStemProgress] = useState<StemSeparationProgress | null>(null);
+  const [stemError, setStemError] = useState<string | null>(null);
+  const [waveformSource, setWaveformSource] = useState<WaveformSource>('full');
 
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [modal, setModal] = useState<ActiveModalType>(null);
@@ -89,11 +181,24 @@ export default function App() {
 
   const refreshStorageStats = useCallback(async () => {
     try {
-      const [rows, bytes] = await Promise.all([listProjects(), getTotalMediaBytes()]);
+      const [rows, mediaBytes, stemBytes] = await Promise.all([
+        listProjects(),
+        getTotalMediaBytes(),
+        getTotalStemBytes(),
+      ]);
       setProjects(rows.map(normalizeProjectRecord));
-      setTotalStorageBytes(bytes);
+      setTotalStorageBytes(mediaBytes + stemBytes);
     } catch {
       // Ignore transient storage stat errors
+    }
+  }, []);
+
+  const refreshCachedModels = useCallback(async () => {
+    try {
+      const info = await getAllCachedModelsInfo();
+      setCachedModels(info);
+    } catch {
+      // Ignore OPFS inspection errors
     }
   }, []);
 
@@ -155,6 +260,14 @@ export default function App() {
       if (!engine) return;
 
       engine.unload();
+      stemsRunnerRef.current?.cancel();
+      setStemProgress(null);
+      setStemError(null);
+      setProjectStems(null);
+      const defaultMixer = createDefaultStemMixerState();
+      setStemMixer(defaultMixer);
+      setAppliedStemMixer(defaultMixer);
+      setWaveformSource('full');
       setIsPlaying(false);
       setShowVideo(false);
       setActiveProject(proj);
@@ -184,6 +297,13 @@ export default function App() {
         const targetTime = clamp(proj.lastTime || 0, 0, Math.max(0, resolvedDuration));
         engine.seek(targetTime);
         setCurrentTime(targetTime);
+
+        // Restore cached AI stems for this project if present
+        const savedStems = await getProjectStems(proj.id).catch(() => null);
+        if (savedStems && activeProjectRef.current?.id === proj.id) {
+          setProjectStems(savedStems);
+          await engine.setStemBuffers(savedStems, defaultMixer);
+        }
 
         // Upgrade older saved projects to higher-resolution 4096 waveform peaks automatically
         if (info.decodedPeaks && info.decodedPeaks.length > proj.peaks.length) {
@@ -249,15 +369,24 @@ export default function App() {
 
     engine.attachMediaElement(videoRef.current);
     engineRef.current = engine;
+    const stemsRunner = new StemsRunner();
+    stemsRunnerRef.current = stemsRunner;
+
+    void detectWebGpuSupport().then(setWebGpuSupport);
+    void refreshCachedModels();
 
     let cancelled = false;
     (async () => {
       try {
-        const [rows, bytes] = await Promise.all([listProjects(), getTotalMediaBytes()]);
+        const [rows, mediaBytes, stemBytes] = await Promise.all([
+          listProjects(),
+          getTotalMediaBytes(),
+          getTotalStemBytes(),
+        ]);
         if (cancelled) return;
         const normalized = rows.map(normalizeProjectRecord);
         setProjects(normalized);
-        setTotalStorageBytes(bytes);
+        setTotalStorageBytes(mediaBytes + stemBytes);
         if (normalized.length > 0) {
           await loadProjectIntoEngine(normalized[0]);
         }
@@ -271,10 +400,13 @@ export default function App() {
     return () => {
       cancelled = true;
       if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
+      if (mixerThrottleRef.current) window.clearTimeout(mixerThrottleRef.current);
+      stemsRunner.dispose();
+      stemsRunnerRef.current = null;
       engine.destroy();
       engineRef.current = null;
     };
-  }, [loadProjectIntoEngine, showToast]);
+  }, [loadProjectIntoEngine, refreshCachedModels, showToast]);
 
   const handleLoadMediaFile = useCallback(
     async (file: File, attachToProjectId?: string) => {
@@ -360,7 +492,16 @@ export default function App() {
             };
 
         await saveProjectMedia(projectId, file);
+        await deleteProjectStems(projectId).catch(() => {});
         await saveProject(record);
+
+        const defaultMixer = createDefaultStemMixerState();
+        setProjectStems(null);
+        setStemMixer(defaultMixer);
+        setAppliedStemMixer(defaultMixer);
+        setWaveformSource('full');
+        setStemProgress(null);
+        setStemError(null);
 
         const seekTime = existing ? clamp(existing.lastTime, 0, info.duration || 0) : 0;
         engine.seek(seekTime);
@@ -505,6 +646,195 @@ export default function App() {
     [updateActiveProject],
   );
 
+  // AI Stem Separation & Live Mixer Handlers
+  const handleChangeStemPrecision = useCallback((nextPrecision: StemModelPrecision) => {
+    setStemPrecision(nextPrecision);
+    setPreferredModelPrecision(nextPrecision);
+  }, []);
+
+  const handleSeparateStems = useCallback(
+    async (scope: StemScope) => {
+      const proj = activeProjectRef.current;
+      const engine = engineRef.current;
+      const runner = stemsRunnerRef.current;
+      if (!proj || !engine || !runner) return;
+
+      const pcm = engine.getOriginalPcm();
+      if (!pcm) {
+        showToast('Decoded PCM audio is unavailable for this file.');
+        return;
+      }
+
+      const songDur = duration || proj.audio.duration || pcm.left.length / pcm.sampleRate;
+      const rangeStart =
+        scope === 'loop' && proj.loop.a !== null && proj.loop.b !== null
+          ? clamp(proj.loop.a, 0, songDur)
+          : 0;
+      const rangeEnd =
+        scope === 'loop' && proj.loop.a !== null && proj.loop.b !== null
+          ? clamp(proj.loop.b, rangeStart + 0.25, songDur)
+          : songDur;
+
+      const startSample = Math.max(0, Math.floor(rangeStart * pcm.sampleRate));
+      const endSample = Math.min(
+        pcm.left.length,
+        Math.max(startSample + 1, Math.ceil(rangeEnd * pcm.sampleRate)),
+      );
+      const sliceL = pcm.left.slice(startSample, endSample);
+      const sliceR = pcm.right.slice(startSample, endSample);
+
+      setIsStemsOpen(true);
+      setStemError(null);
+      setStemProgress({
+        phase: 'initializing',
+        precision: stemPrecision,
+        backend: webGpuSupport.supported ? 'webgpu' : 'wasm',
+        message: 'Preparing audio chunks...',
+        progress: 0,
+      });
+
+      try {
+        const separated = await runner.separateAudio({
+          projectId: proj.id,
+          scope,
+          rangeStart,
+          rangeEnd,
+          precision: stemPrecision,
+          sampleRate: pcm.sampleRate,
+          left: sliceL,
+          right: sliceR,
+          onProgress: (prog) => {
+            if (activeProjectRef.current?.id === proj.id) {
+              setStemProgress(prog);
+            }
+          },
+        });
+
+        await refreshCachedModels();
+        if (activeProjectRef.current?.id !== proj.id) return;
+
+        await saveProjectStems(separated);
+        setProjectStems(separated);
+        setStemProgress(null);
+
+        const nextMixer = projectStems ? stemMixer : createDefaultStemMixerState();
+        setStemMixer(nextMixer);
+        setAppliedStemMixer(nextMixer);
+        await engine.setStemBuffers(separated, nextMixer);
+        await refreshStorageStats();
+        showToast(
+          scope === 'loop'
+            ? 'Loop stems ready — use Guitar or Backing presets!'
+            : 'Full-song 6 stems ready and saved locally!',
+        );
+      } catch (err) {
+        setStemProgress(null);
+        if (err instanceof StemsCancelledError) {
+          showToast('Stem separation cancelled');
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : 'Stem separation failed.';
+        setStemError(msg);
+        showToast(msg);
+      }
+    },
+    [
+      duration,
+      projectStems,
+      refreshCachedModels,
+      refreshStorageStats,
+      showToast,
+      stemMixer,
+      stemPrecision,
+      webGpuSupport.supported,
+    ],
+  );
+
+  const handleCancelStems = useCallback(() => {
+    stemsRunnerRef.current?.cancel();
+  }, []);
+
+  const handleStemMixerChange = useCallback((nextMixer: StemMixerState) => {
+    setStemMixer(nextMixer);
+    if (mixerThrottleRef.current) {
+      window.clearTimeout(mixerThrottleRef.current);
+    }
+    mixerThrottleRef.current = window.setTimeout(() => {
+      setAppliedStemMixer(nextMixer);
+      void engineRef.current?.applyStemMixer(nextMixer);
+    }, 90);
+  }, []);
+
+  const handleExportStemWav = useCallback(
+    (stemId: StemId) => {
+      const proj = activeProjectRef.current;
+      if (!proj || !projectStems) return;
+      const pair = projectStems.stems[stemId];
+      if (!pair) return;
+      downloadStemWav(stemId, proj.title, pair[0], pair[1], projectStems.sampleRate);
+      showToast(`Exported ${stemId} stem as 16-bit WAV`);
+    },
+    [projectStems, showToast],
+  );
+
+  const handleRemoveProjectStems = useCallback(async () => {
+    const proj = activeProjectRef.current;
+    if (!proj) return;
+    await deleteProjectStems(proj.id);
+    const defaultMixer = createDefaultStemMixerState();
+    setProjectStems(null);
+    setStemMixer(defaultMixer);
+    setAppliedStemMixer(defaultMixer);
+    setWaveformSource('full');
+    await engineRef.current?.setStemBuffers(null, defaultMixer);
+    await refreshStorageStats();
+    showToast('Removed separated stems for this track');
+  }, [refreshStorageStats, showToast]);
+
+  const handleClearOpfsModels = useCallback(async () => {
+    await clearCachedModels();
+    await refreshCachedModels();
+    showToast('Cleared cached AI models from OPFS');
+  }, [refreshCachedModels, showToast]);
+
+  const displayedPeaks = useMemo(() => {
+    if (!activeProject) return [];
+    if (!projectStems || waveformSource === 'full') {
+      return activeProject.peaks;
+    }
+
+    const totalDur = duration || activeProject.audio.duration;
+    if (waveformSource === 'guitar') {
+      if (projectStems.scope === 'full') {
+        return projectStems.guitarPeaks;
+      }
+      return overlayLoopPeaks(
+        activeProject.peaks,
+        projectStems.guitarPeaks,
+        totalDur,
+        projectStems.rangeStart,
+        projectStems.rangeEnd,
+      );
+    }
+
+    // waveformSource === 'active'
+    const gains = getEffectiveStemGains(appliedStemMixer);
+    if (isUnityStemMix(gains)) {
+      return activeProject.peaks;
+    }
+    const pcm = engineRef.current?.getOriginalPcm();
+    if (!pcm) return activeProject.peaks;
+
+    const [mixedL, mixedR] = mixStemsIntoBaseBuffer(
+      [pcm.left, pcm.right],
+      projectStems,
+      gains,
+      pcm.sampleRate,
+    );
+    return downsampleChannelData([mixedL, mixedR], DEFAULT_BAR_COUNT);
+  }, [activeProject, appliedStemMixer, duration, projectStems, waveformSource]);
+
   const handleMemoChange = useCallback(
     (nextMemo: SongMemo) => {
       updateActiveProject((prev) => ({ ...prev, memo: nextMemo }));
@@ -599,12 +929,19 @@ export default function App() {
       }
 
       await deleteProject(targetId);
-      const remaining = (await listProjects()).map(normalizeProjectRecord);
-      const bytes = await getTotalMediaBytes();
+      const [remainingRows, mediaBytes, stemBytes] = await Promise.all([
+        listProjects(),
+        getTotalMediaBytes(),
+        getTotalStemBytes(),
+      ]);
+      const remaining = remainingRows.map(normalizeProjectRecord);
       setProjects(remaining);
-      setTotalStorageBytes(bytes);
+      setTotalStorageBytes(mediaBytes + stemBytes);
 
       if (wasActive) {
+        setProjectStems(null);
+        setWaveformSource('full');
+        setIsStemsOpen(false);
         if (remaining.length > 0) {
           await loadProjectIntoEngine(remaining[0]);
         } else {
@@ -631,9 +968,15 @@ export default function App() {
 
   const handleConfirmClearAll = useCallback(async () => {
     engineRef.current?.unload();
+    stemsRunnerRef.current?.cancel();
     await clearAllData();
     setProjects([]);
     setTotalStorageBytes(0);
+    setProjectStems(null);
+    setWaveformSource('full');
+    setStemProgress(null);
+    setStemError(null);
+    setIsStemsOpen(false);
     setActiveProject(null);
     activeProjectRef.current = null;
     setHasMediaBlob(false);
@@ -994,10 +1337,10 @@ export default function App() {
               </div>
             )}
 
-            {/* Waveform + Transport + Collapsible EQ Card */}
+            {/* Waveform + Transport + Collapsible Stems & EQ Card */}
             <section className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl p-3 sm:p-4 space-y-3">
               <WaveformCanvas
-                peaks={activeProject.peaks}
+                peaks={displayedPeaks}
                 duration={duration || activeProject.audio.duration}
                 currentTime={currentTime}
                 loop={activeProject.loop}
@@ -1008,8 +1351,16 @@ export default function App() {
                 isDecodingWaveform={isDecodingWaveform}
                 eqEnabled={activeProject.eq.enabled}
                 isEqOpen={isEqOpen}
+                stemsAvailable={Boolean(projectStems)}
+                isStemsOpen={isStemsOpen}
+                waveformSource={waveformSource}
+                stemScope={projectStems?.scope}
+                stemRangeStart={projectStems?.rangeStart}
+                stemRangeEnd={projectStems?.rangeEnd}
                 disabled={!hasMediaBlob}
                 onToggleEq={() => setIsEqOpen((v) => !v)}
+                onToggleStems={() => setIsStemsOpen((v) => !v)}
+                onChangeWaveformSource={setWaveformSource}
                 onSeek={handleSeek}
                 onUpdateLoop={updateLoop}
               />
@@ -1032,6 +1383,29 @@ export default function App() {
                 onSetSpeed={handleSetSpeed}
                 onSetPitch={handleSetPitch}
               />
+
+              {isStemsOpen && (
+                <StemsPanel
+                  stems={projectStems}
+                  mixer={stemMixer}
+                  precision={stemPrecision}
+                  cachedModels={cachedModels}
+                  webGpuSupport={webGpuSupport}
+                  progress={stemProgress}
+                  errorMessage={stemError}
+                  duration={duration || activeProject.audio.duration}
+                  currentTime={currentTime}
+                  loop={activeProject.loop}
+                  isWasmAudioReady={stretchMode === 'wasm' && hasMediaBlob}
+                  onChangePrecision={handleChangeStemPrecision}
+                  onSeparate={(scope) => void handleSeparateStems(scope)}
+                  onCancel={handleCancelStems}
+                  onChangeMixer={handleStemMixerChange}
+                  onExportStem={handleExportStemWav}
+                  onRemoveStems={() => void handleRemoveProjectStems()}
+                  onClearOpfsModel={() => void handleClearOpfsModels()}
+                />
+              )}
 
               {isEqOpen && (
                 <EqFilterPanel eq={activeProject.eq} onChange={handleEqChange} />

@@ -1,0 +1,224 @@
+import type { StemModelPrecision } from '../types/stems';
+
+const OPFS_MODELS_DIR = 'earlab-models';
+const PRECISION_STORAGE_KEY = 'earlab-stem-precision';
+
+export interface StemModelSpec {
+  precision: StemModelPrecision;
+  label: string;
+  fileName: string;
+  url: string;
+  approxBytes: number;
+  approxLabel: string;
+}
+
+export const STEM_MODEL_SPECS: Record<StemModelPrecision, StemModelSpec> = {
+  fp16: {
+    precision: 'fp16',
+    label: 'FP16 (Fast)',
+    fileName: 'bs_roformer_sw_6stem_fp16.onnx',
+    url: 'https://huggingface.co/elicwhite/bs-roformer-sw-6stem-onnx/resolve/main/bs_roformer_sw_6stem_fp16.onnx',
+    approxBytes: 352_321_536,
+    approxLabel: '~336 MB',
+  },
+  fp32: {
+    precision: 'fp32',
+    label: 'FP32 (HQ)',
+    fileName: 'bs_roformer_sw_6stem_fp32.onnx',
+    url: 'https://huggingface.co/elicwhite/bs-roformer-sw-6stem-onnx/resolve/main/bs_roformer_sw_6stem_fp32.onnx',
+    approxBytes: 701_497_344,
+    approxLabel: '~669 MB',
+  },
+};
+
+export interface CachedModelInfo {
+  precision: StemModelPrecision;
+  cached: boolean;
+  bytes: number;
+}
+
+export function isOpfsSupported(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.storage?.getDirectory === 'function'
+  );
+}
+
+export function getPreferredModelPrecision(): StemModelPrecision {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const saved = localStorage.getItem(PRECISION_STORAGE_KEY);
+      if (saved === 'fp16' || saved === 'fp32') {
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage errors (e.g., worker or private context).
+  }
+  return 'fp16';
+}
+
+export function setPreferredModelPrecision(precision: StemModelPrecision): void {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(PRECISION_STORAGE_KEY, precision);
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+async function getModelsDir(create: boolean): Promise<FileSystemDirectoryHandle | null> {
+  if (!isOpfsSupported()) return null;
+  try {
+    const root = await navigator.storage.getDirectory();
+    return await root.getDirectoryHandle(OPFS_MODELS_DIR, { create });
+  } catch {
+    return null;
+  }
+}
+
+export async function getCachedModelInfo(
+  precision: StemModelPrecision,
+): Promise<CachedModelInfo> {
+  const dir = await getModelsDir(false);
+  if (!dir) {
+    return { precision, cached: false, bytes: 0 };
+  }
+  try {
+    const fileHandle = await dir.getFileHandle(STEM_MODEL_SPECS[precision].fileName);
+    const file = await fileHandle.getFile();
+    return {
+      precision,
+      cached: file.size > 1_000_000,
+      bytes: file.size,
+    };
+  } catch {
+    return { precision, cached: false, bytes: 0 };
+  }
+}
+
+export async function getAllCachedModelsInfo(): Promise<
+  Record<StemModelPrecision, CachedModelInfo>
+> {
+  const [fp16, fp32] = await Promise.all([
+    getCachedModelInfo('fp16'),
+    getCachedModelInfo('fp32'),
+  ]);
+  return { fp16, fp32 };
+}
+
+export async function clearCachedModels(precision?: StemModelPrecision): Promise<void> {
+  const dir = await getModelsDir(false);
+  if (!dir) return;
+
+  const targets: StemModelPrecision[] = precision ? [precision] : ['fp16', 'fp32'];
+  await Promise.all(
+    targets.map(async (p) => {
+      try {
+        await dir.removeEntry(STEM_MODEL_SPECS[p].fileName);
+      } catch {
+        // Ignore if file does not exist.
+      }
+    }),
+  );
+}
+
+/**
+ * Loads the ONNX model buffer from OPFS, or downloads it from Hugging Face with
+ * streaming progress and saves it to OPFS for subsequent sessions.
+ */
+export async function ensureModelInOpfs(
+  precision: StemModelPrecision,
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+  },
+): Promise<ArrayBuffer> {
+  const spec = STEM_MODEL_SPECS[precision];
+  const dir = await getModelsDir(true);
+
+  if (dir) {
+    try {
+      const existingHandle = await dir.getFileHandle(spec.fileName);
+      const file = await existingHandle.getFile();
+      if (file.size > 1_000_000) {
+        options?.onProgress?.(file.size, file.size);
+        return await file.arrayBuffer();
+      }
+    } catch {
+      // Not cached yet; continue to download.
+    }
+  }
+
+  const response = await fetch(spec.url, { signal: options?.signal });
+  if (!response.ok || !response.body) {
+    throw new Error(
+      `Failed to download ${spec.label} model (HTTP ${response.status} ${response.statusText})`,
+    );
+  }
+
+  const contentLengthHeader = Number(response.headers.get('content-length') || 0);
+  const totalBytes = contentLengthHeader > 0 ? contentLengthHeader : spec.approxBytes;
+  const reader = response.body.getReader();
+
+  let fileHandle: FileSystemFileHandle | null = null;
+  let writable: FileSystemWritableFileStream | null = null;
+  const fallbackChunks: Uint8Array[] = [];
+
+  if (dir) {
+    try {
+      fileHandle = await dir.getFileHandle(spec.fileName, { create: true });
+      if (typeof fileHandle.createWritable === 'function') {
+        writable = await fileHandle.createWritable();
+      }
+    } catch {
+      writable = null;
+    }
+  }
+
+  let downloadedBytes = 0;
+  try {
+    while (true) {
+      if (options?.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      downloadedBytes += value.byteLength;
+      if (writable) {
+        await writable.write(value as unknown as BufferSource);
+      } else {
+        fallbackChunks.push(value);
+      }
+      options?.onProgress?.(downloadedBytes, totalBytes);
+    }
+
+    if (writable && fileHandle) {
+      await writable.close();
+      writable = null;
+      const savedFile = await fileHandle.getFile();
+      return await savedFile.arrayBuffer();
+    }
+
+    const totalLen = fallbackChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0);
+    const merged = new Uint8Array(totalLen);
+    let offset = 0;
+    for (const chunk of fallbackChunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return merged.buffer;
+  } catch (err) {
+    if (writable) {
+      try {
+        await writable.abort();
+      } catch {
+        // Ignore abort cleanup failure.
+      }
+    }
+    throw err;
+  }
+}

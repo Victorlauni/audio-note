@@ -1,14 +1,20 @@
 import type { ProjectRecord } from '../types/project';
+import { STEM_DISPLAY_ORDER, type StoredProjectStems } from '../types/stems';
 
 const DB_NAME = 'earlab-db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const PROJECTS_STORE = 'projects';
 const MEDIA_STORE = 'media';
+const STEMS_STORE = 'stems';
 
 interface StoredMediaRecord {
   id: string;
   blob: Blob;
   size: number;
+}
+
+interface StoredStemsRecord extends StoredProjectStems {
+  byteSize?: number;
 }
 
 function openDatabase(): Promise<IDBDatabase> {
@@ -21,6 +27,9 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(MEDIA_STORE)) {
         db.createObjectStore(MEDIA_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(STEMS_STORE)) {
+        db.createObjectStore(STEMS_STORE, { keyPath: 'projectId' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -95,17 +104,55 @@ export async function getProjectMedia(id: string): Promise<Blob | null> {
   return record?.blob ?? null;
 }
 
+function computeStemRecordBytes(record: StoredProjectStems): number {
+  let bytes = 0;
+  for (const id of STEM_DISPLAY_ORDER) {
+    const pair = record.stems[id];
+    if (pair) {
+      bytes += pair[0].byteLength + pair[1].byteLength;
+    }
+  }
+  return bytes;
+}
+
+export async function saveProjectStems(stems: StoredProjectStems): Promise<void> {
+  const record: StoredStemsRecord = {
+    ...stems,
+    byteSize: computeStemRecordBytes(stems),
+  };
+  await runTx<IDBValidKey>(STEMS_STORE, 'readwrite', (tx) =>
+    tx.objectStore(STEMS_STORE).put(record),
+  );
+}
+
+export async function getProjectStems(
+  projectId: string,
+): Promise<StoredProjectStems | null> {
+  const row = await runTx<StoredStemsRecord | undefined>(STEMS_STORE, 'readonly', (tx) =>
+    tx.objectStore(STEMS_STORE).get(projectId),
+  );
+  return row ?? null;
+}
+
+export async function deleteProjectStems(projectId: string): Promise<void> {
+  await runTx<void>(STEMS_STORE, 'readwrite', (tx) => {
+    tx.objectStore(STEMS_STORE).delete(projectId);
+  });
+}
+
 export async function deleteProject(id: string): Promise<void> {
-  await runTx<void>([PROJECTS_STORE, MEDIA_STORE], 'readwrite', (tx) => {
+  await runTx<void>([PROJECTS_STORE, MEDIA_STORE, STEMS_STORE], 'readwrite', (tx) => {
     tx.objectStore(PROJECTS_STORE).delete(id);
     tx.objectStore(MEDIA_STORE).delete(id);
+    tx.objectStore(STEMS_STORE).delete(id);
   });
 }
 
 export async function clearAllData(): Promise<void> {
-  await runTx<void>([PROJECTS_STORE, MEDIA_STORE], 'readwrite', (tx) => {
+  await runTx<void>([PROJECTS_STORE, MEDIA_STORE, STEMS_STORE], 'readwrite', (tx) => {
     tx.objectStore(PROJECTS_STORE).clear();
     tx.objectStore(MEDIA_STORE).clear();
+    tx.objectStore(STEMS_STORE).clear();
   });
 }
 
@@ -114,4 +161,14 @@ export async function getTotalMediaBytes(): Promise<number> {
     tx.objectStore(MEDIA_STORE).getAll(),
   );
   return (rows ?? []).reduce((sum, item) => sum + (item.size || item.blob?.size || 0), 0);
+}
+
+export async function getTotalStemBytes(): Promise<number> {
+  const rows = await runTx<StoredStemsRecord[]>(STEMS_STORE, 'readonly', (tx) =>
+    tx.objectStore(STEMS_STORE).getAll(),
+  );
+  return (rows ?? []).reduce(
+    (sum, item) => sum + (item.byteSize ?? computeStemRecordBytes(item)),
+    0,
+  );
 }
