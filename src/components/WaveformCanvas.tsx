@@ -1,6 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Crosshair, Minus, Plus, SlidersHorizontal, Sparkles } from 'lucide-react';
+import {
+  Crosshair,
+  Minus,
+  Music2,
+  Plus,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
 import { computeTimelineBars } from '../audio/waveform';
+import {
+  formatChordDisplay,
+  type ChordDisplayMode,
+  type StoredProjectAnalysis,
+} from '../types/analysis';
 import type { LoopRegion, TimestampLabel } from '../types/project';
 import type { StemScope, WaveformSource } from '../types/stems';
 import { clamp, formatBytes, formatTime } from '../utils/time';
@@ -23,10 +36,22 @@ interface WaveformCanvasProps {
   stemScope?: StemScope;
   stemRangeStart?: number;
   stemRangeEnd?: number;
+  analysis?: StoredProjectAnalysis | null;
+  isAnalysisOpen?: boolean;
+  chordDisplay?: ChordDisplayMode;
+  showBeatGrid?: boolean;
+  showChordLane?: boolean;
   disabled?: boolean;
   onToggleEq: () => void;
   onToggleStems?: () => void;
+  onToggleAnalysis?: () => void;
   onChangeWaveformSource?: (source: WaveformSource) => void;
+  onChangeChordDisplay?: (mode: ChordDisplayMode) => void;
+  onToggleBeatGrid?: () => void;
+  onToggleChordLane?: () => void;
+  onUpdateChordSegment?: (segmentId: string, nextLabel: string) => void;
+  onFillKeyBpmToMemo?: () => void;
+  onCopyChordsToLabels?: () => void;
   onSeek: (time: number) => void;
   onUpdateLoop: (nextLoop: LoopRegion) => void;
 }
@@ -61,10 +86,22 @@ export function WaveformCanvas({
   stemScope,
   stemRangeStart,
   stemRangeEnd,
+  analysis = null,
+  isAnalysisOpen = false,
+  chordDisplay = 'extended',
+  showBeatGrid = true,
+  showChordLane = true,
   disabled = false,
   onToggleEq,
   onToggleStems,
+  onToggleAnalysis,
   onChangeWaveformSource,
+  onChangeChordDisplay,
+  onToggleBeatGrid,
+  onToggleChordLane,
+  onUpdateChordSegment,
+  onFillKeyBpmToMemo,
+  onCopyChordsToLabels,
   onSeek,
   onUpdateLoop,
 }: WaveformCanvasProps) {
@@ -75,6 +112,14 @@ export function WaveformCanvas({
   const [viewStart, setViewStart] = useState<number>(0);
   const [followPlayhead, setFollowPlayhead] = useState<boolean>(true);
   const [tooltip, setTooltip] = useState<{ x: number; text: string } | null>(null);
+  const [inspectingChordId, setInspectingChordId] = useState<string | null>(null);
+  const [customChordInput, setCustomChordInput] = useState<string>('');
+
+  const inspectingChord = useMemo(
+    () =>
+      analysis?.chords.find((c) => c.id === inspectingChordId) ?? null,
+    [analysis, inspectingChordId],
+  );
 
   const windowRange = useMemo(() => {
     const safeDur = Math.max(duration, 0.1);
@@ -171,23 +216,51 @@ export function WaveformCanvas({
     ctx.lineTo(w, RULER_HEIGHT);
     ctx.stroke();
 
-    // Adaptive ruler ticks
-    const step = winDur > 180 ? 30 : winDur > 75 ? 15 : winDur > 30 ? 5 : winDur > 12 ? 2 : 1;
-    const firstTick = Math.ceil(start / step) * step;
-    ctx.fillStyle = textMuted;
-    ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
+    // Adaptive ruler ticks or bar numbers
+    const hasDownbeats = Boolean(analysis && showBeatGrid && analysis.beats.length > 0);
+    if (!hasDownbeats) {
+      const step = winDur > 180 ? 30 : winDur > 75 ? 15 : winDur > 30 ? 5 : winDur > 12 ? 2 : 1;
+      const firstTick = Math.ceil(start / step) * step;
+      ctx.fillStyle = textMuted;
+      ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
 
-    for (let t = firstTick; t <= end; t += step) {
-      const x = timeToX(t);
-      ctx.strokeStyle = borderSubtle;
-      ctx.beginPath();
-      ctx.moveTo(x, RULER_HEIGHT - 5);
-      ctx.lineTo(x, RULER_HEIGHT);
-      ctx.stroke();
-      if (x > 22 && x < w - 42) {
-        const mins = Math.floor(t / 60);
-        const secs = Math.floor(t % 60);
-        ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, x + 4, 16);
+      for (let t = firstTick; t <= end; t += step) {
+        const x = timeToX(t);
+        ctx.strokeStyle = borderSubtle;
+        ctx.beginPath();
+        ctx.moveTo(x, RULER_HEIGHT - 5);
+        ctx.lineTo(x, RULER_HEIGHT);
+        ctx.stroke();
+        if (x > 22 && x < w - 42) {
+          const mins = Math.floor(t / 60);
+          const secs = Math.floor(t % 60);
+          ctx.fillText(`${mins}:${String(secs).padStart(2, '0')}`, x + 4, 16);
+        }
+      }
+    }
+
+    // Beat & Downbeat Grid Lines
+    if (analysis && showBeatGrid && analysis.beats.length > 0) {
+      let lastBarLabelX = -100;
+      ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      for (const beat of analysis.beats) {
+        if (beat.time < start || beat.time > end) continue;
+        const x = timeToX(beat.time);
+        ctx.save();
+        ctx.strokeStyle = beat.isDownbeat ? accentLoop : textMuted;
+        ctx.globalAlpha = beat.isDownbeat ? 0.36 : 0.12;
+        ctx.lineWidth = beat.isDownbeat ? 1.25 : 1;
+        ctx.beginPath();
+        ctx.moveTo(x, RULER_HEIGHT);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+        ctx.restore();
+
+        if (beat.isDownbeat && x > lastBarLabelX + 34 && x < w - 26) {
+          ctx.fillStyle = textMuted;
+          ctx.fillText(`B${beat.barNumber}`, x + 3, 16);
+          lastBarLabelX = x;
+        }
       }
     }
 
@@ -306,6 +379,8 @@ export function WaveformCanvas({
     labels,
     windowRange,
     stemsAvailable,
+    analysis,
+    showBeatGrid,
     waveformSource,
     stemScope,
     stemRangeStart,
@@ -457,6 +532,30 @@ export function WaveformCanvas({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Chords & Beats Toggle */}
+          {onToggleAnalysis && (
+            <button
+              type="button"
+              onClick={onToggleAnalysis}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                isAnalysisOpen
+                  ? 'bg-violet-400 text-slate-950 border-transparent font-semibold'
+                  : 'bg-[var(--bg-app)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:border-slate-500'
+              }`}
+              title="Toggle Auto Chords, BPM & Beat Grid"
+            >
+              <Music2 className="w-3.5 h-3.5" />
+              <span>Chords &amp; Beats</span>
+              {analysis && (
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    isAnalysisOpen ? 'bg-slate-950' : 'bg-[var(--accent-pin)]'
+                  }`}
+                />
+              )}
+            </button>
+          )}
+
           {/* Stems (AI) Toggle */}
           {onToggleStems && (
             <button
@@ -570,18 +669,190 @@ export function WaveformCanvas({
         </div>
       </div>
 
-      {/* Canvas Container */}
-      <div className="relative rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] overflow-hidden">
+      {/* Live Chord & Tempo HUD (when beat/chord analysis exists) */}
+      {analysis && (
+        <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {(() => {
+              const curIdx = analysis.chords.findIndex(
+                (c) => currentTime >= c.start && currentTime < c.end,
+              );
+              const curSeg =
+                curIdx >= 0
+                  ? analysis.chords[curIdx]
+                  : analysis.chords[0] ?? null;
+              const nextSeg =
+                curIdx >= 0 && curIdx + 1 < analysis.chords.length
+                  ? analysis.chords[curIdx + 1]
+                  : null;
+              const nowText = curSeg ? formatChordDisplay(curSeg, chordDisplay) : '—';
+              const nextText = nextSeg ? formatChordDisplay(nextSeg, chordDisplay) : 'End';
+
+              let activeBeatInBar = 1;
+              for (const b of analysis.beats) {
+                if (b.time <= currentTime + 0.04) activeBeatInBar = b.beatInBar;
+                else break;
+              }
+              const beatsCount = analysis.timeSignature.startsWith('3/') ? 3 : 4;
+              const reviewCount = analysis.chords.filter((c) => !c.agree).length;
+
+              return (
+                <>
+                  <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-violet-500/15 border border-violet-400/45">
+                    <span className="text-[10px] uppercase tracking-wider text-violet-300">
+                      Now
+                    </span>
+                    <span className="font-mono text-sm font-bold text-[var(--text-primary)] min-w-[44px]">
+                      {nowText}
+                    </span>
+                  </div>
+
+                  {analysis.beats.length > 0 && (
+                    <div
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--bg-card)] border border-[var(--border-subtle)]"
+                      title="Beat pulse synced to detected beat grid"
+                    >
+                      {Array.from({ length: beatsCount }, (_, idx) => {
+                        const beatNum = idx + 1;
+                        const isActive = beatNum === activeBeatInBar && duration > 0;
+                        return (
+                          <span
+                            key={beatNum}
+                            className={`rounded-full transition-transform ${
+                              beatNum === 1 ? 'w-2.5 h-2.5' : 'w-2 h-2'
+                            } ${
+                              isActive
+                                ? beatNum === 1
+                                  ? 'bg-[var(--accent-loop)] scale-115'
+                                  : 'bg-[var(--accent-primary)] scale-110'
+                                : 'bg-slate-700'
+                            }`}
+                          />
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <span className="text-xs text-[var(--text-muted)] font-mono">
+                    Next:{' '}
+                    <strong className="text-[var(--text-primary)]">{nextText}</strong>
+                  </span>
+
+                  <span className="px-2 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[11px] font-mono text-violet-200">
+                    {analysis.bpm} BPM · {analysis.timeSignature}
+                  </span>
+
+                  <span className="px-2 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[11px] font-mono text-sky-300">
+                    Key: {analysis.key} {analysis.keyMode}
+                  </span>
+
+                  {analysis.mode === 'hybrid' && (
+                    <span
+                      className={`px-2 py-0.5 rounded bg-[var(--bg-card)] border text-[11px] font-mono ${
+                        reviewCount > 0
+                          ? 'border-amber-500/40 text-amber-300'
+                          : 'border-emerald-500/40 text-emerald-300'
+                      }`}
+                      title="Agreement between Neural BTC and Local DSP CQT Chroma"
+                    >
+                      {reviewCount > 0
+                        ? `Cross-Check: ${analysis.agreementPct}% (${reviewCount} review)`
+                        : 'Cross-Check: 100%'}
+                    </span>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onChangeChordDisplay && (
+              <div className="inline-flex rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] p-0.5">
+                {(['simple', 'extended'] as const).map((dm) => (
+                  <button
+                    key={dm}
+                    type="button"
+                    onClick={() => onChangeChordDisplay(dm)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                      chordDisplay === dm
+                        ? 'bg-violet-400 text-slate-950 font-semibold'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {dm === 'simple' ? 'Simple' : 'Extended'}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {onToggleBeatGrid && (
+              <button
+                type="button"
+                onClick={onToggleBeatGrid}
+                className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                  showBeatGrid
+                    ? 'bg-[var(--bg-elevated)] border-[var(--accent-primary)]/60 text-[var(--accent-primary)]'
+                    : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-muted)]'
+                }`}
+              >
+                Grid {showBeatGrid ? 'ON' : 'OFF'}
+              </button>
+            )}
+
+            {onToggleChordLane && (
+              <button
+                type="button"
+                onClick={onToggleChordLane}
+                className={`px-2 py-1 rounded-lg text-[11px] font-medium border transition cursor-pointer ${
+                  showChordLane
+                    ? 'bg-[var(--bg-elevated)] border-violet-400/60 text-violet-200'
+                    : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-muted)]'
+                }`}
+              >
+                Chords {showChordLane ? 'ON' : 'OFF'}
+              </button>
+            )}
+
+            {onFillKeyBpmToMemo && (
+              <button
+                type="button"
+                onClick={onFillKeyBpmToMemo}
+                className="px-2 py-1 rounded-lg text-[11px] font-medium bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-sky-400/60 transition cursor-pointer"
+                title="Write detected Key, Mode & BPM into Global Song Memo"
+              >
+                ↗ Fill Memo
+              </button>
+            )}
+
+            {onCopyChordsToLabels && (
+              <button
+                type="button"
+                onClick={onCopyChordsToLabels}
+                className="px-2 py-1 rounded-lg text-[11px] font-medium bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-emerald-400/60 transition cursor-pointer"
+                title="Copy chord transitions into editable Timestamp Labels"
+              >
+                ↘ Copy Labels
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Canvas & Attached Chord Lane Container */}
+      <div className="relative rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)]">
         <canvas
           ref={canvasRef}
-          onPointerDown={handlePointerDown}
+          onPointerDown={(e) => {
+            setInspectingChordId(null);
+            handlePointerDown(e);
+          }}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           onPointerLeave={() => setTooltip(null)}
-          className={`w-full h-40 sm:h-44 block touch-none ${
-            disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
-          }`}
+          className={`w-full h-40 sm:h-44 block touch-none rounded-t-lg ${
+            analysis && showChordLane ? '' : 'rounded-b-lg'
+          } ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
           aria-label="Interactive audio waveform with A-B loop handles and timestamp pins"
         />
         {tooltip && (
@@ -590,6 +861,175 @@ export function WaveformCanvas({
             className="pointer-events-none absolute top-2 px-2 py-1 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] shadow-md whitespace-nowrap z-10"
           >
             {tooltip.text}
+          </div>
+        )}
+
+        {/* Attached Chord Lane synced 1:1 with zoom/pan */}
+        {analysis && showChordLane && (
+          <div className="relative h-11 border-t border-[var(--border-subtle)] bg-[#0e1420] rounded-b-lg overflow-hidden">
+            {analysis.chords.map((seg) => {
+              if (seg.end < windowRange.start || seg.start > windowRange.end) return null;
+              const leftPct = Math.max(
+                0,
+                ((seg.start - windowRange.start) / windowRange.winDur) * 100,
+              );
+              const rightPct = Math.min(
+                100,
+                ((seg.end - windowRange.start) / windowRange.winDur) * 100,
+              );
+              const widthPct = rightPct - leftPct;
+              if (widthPct < 1.0) return null;
+
+              const isPlayingHere = currentTime >= seg.start && currentTime < seg.end;
+              const label = formatChordDisplay(seg, chordDisplay);
+              const altDsp = seg.dspCandidate
+                ? chordDisplay === 'simple'
+                  ? seg.dspCandidate.simpleLabel
+                  : seg.dspCandidate.label
+                : '';
+
+              return (
+                <button
+                  key={seg.id}
+                  type="button"
+                  onClick={() => {
+                    onSeek(seg.start);
+                    setInspectingChordId(seg.id);
+                    setCustomChordInput(label);
+                  }}
+                  style={{
+                    left: `calc(${leftPct}% + 2px)`,
+                    width: `calc(${widthPct}% - 4px)`,
+                  }}
+                  title={
+                    !seg.agree && seg.dspCandidate
+                      ? `${label} (DSP suggests ${altDsp}) — click to inspect`
+                      : `${label} (${formatTime(seg.start)}) — click to inspect/edit`
+                  }
+                  className={`absolute top-1 bottom-1 px-1.5 rounded-md border flex items-center justify-between text-[11px] font-mono font-semibold overflow-hidden cursor-pointer transition ${
+                    isPlayingHere
+                      ? 'bg-violet-500/20 border-violet-400 text-[var(--text-primary)]'
+                      : !seg.agree
+                        ? 'bg-amber-500/[0.07] border-dashed border-amber-400/70 text-[var(--text-primary)] hover:border-amber-300'
+                        : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-violet-400/60'
+                  }`}
+                >
+                  <span className="truncate">{label}</span>
+                  {!seg.agree && (
+                    <span className="ml-1 shrink-0 px-1 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300">
+                      ~
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Inline Chord Cross-Check Inspector Popover */}
+        {inspectingChord && onUpdateChordSegment && (
+          <div className="absolute left-1/2 bottom-12 -translate-x-1/2 w-[min(360px,calc(100%-16px))] bg-[var(--bg-elevated)] border border-violet-400/55 rounded-xl p-3 shadow-2xl z-30 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[var(--text-primary)]">
+                Bar {inspectingChord.barNumber} · Beat {inspectingChord.beatInBar} (
+                {formatTime(inspectingChord.start)})
+              </span>
+              <button
+                type="button"
+                onClick={() => setInspectingChordId(null)}
+                className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                aria-label="Close chord inspector"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {inspectingChord.aiCandidate && (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)]">
+                <div>
+                  <div className="text-[10px] text-[var(--text-muted)]">
+                    AI Neural (BTC-ISMIR19)
+                  </div>
+                  <div className="font-mono text-xs font-bold text-[var(--text-primary)]">
+                    {chordDisplay === 'simple'
+                      ? inspectingChord.aiCandidate.simpleLabel
+                      : inspectingChord.aiCandidate.label}{' '}
+                    <span className="font-normal text-[var(--text-muted)]">
+                      ({Math.round(inspectingChord.aiCandidate.confidence * 100)}%)
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateChordSegment(
+                      inspectingChord.id,
+                      inspectingChord.aiCandidate!.label,
+                    );
+                    setInspectingChordId(null);
+                  }}
+                  className="px-2 py-0.5 rounded text-[11px] font-semibold bg-violet-400 text-slate-950 hover:bg-violet-300 cursor-pointer"
+                >
+                  Use
+                </button>
+              </div>
+            )}
+
+            {inspectingChord.dspCandidate && (
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)]">
+                <div>
+                  <div className="text-[10px] text-[var(--text-muted)]">
+                    DSP Cross-Check (CQT Chroma)
+                  </div>
+                  <div className="font-mono text-xs font-bold text-[var(--text-primary)]">
+                    {chordDisplay === 'simple'
+                      ? inspectingChord.dspCandidate.simpleLabel
+                      : inspectingChord.dspCandidate.label}{' '}
+                    <span className="font-normal text-[var(--text-muted)]">
+                      ({Math.round(inspectingChord.dspCandidate.confidence * 100)}%)
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateChordSegment(
+                      inspectingChord.id,
+                      inspectingChord.dspCandidate!.label,
+                    );
+                    setInspectingChordId(null);
+                  }}
+                  className="px-2 py-0.5 rounded text-[11px] font-semibold bg-[var(--accent-loop)] text-slate-950 hover:opacity-90 cursor-pointer"
+                >
+                  Use
+                </button>
+              </div>
+            )}
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const cleaned = customChordInput.trim();
+                if (!cleaned) return;
+                onUpdateChordSegment(inspectingChord.id, cleaned);
+                setInspectingChordId(null);
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <input
+                type="text"
+                value={customChordInput}
+                onChange={(e) => setCustomChordInput(e.target.value)}
+                placeholder="Custom chord (e.g. F/A)"
+                className="flex-1 px-2 py-1 rounded-md bg-[var(--bg-app)] border border-[var(--border-subtle)] focus:border-[var(--accent-primary)] focus:outline-none font-mono text-xs text-[var(--text-primary)]"
+              />
+              <button
+                type="submit"
+                className="px-2.5 py-1 rounded-md text-xs font-semibold bg-[var(--accent-primary)] text-slate-950 hover:opacity-90 cursor-pointer"
+              >
+                Apply
+              </button>
+            </form>
           </div>
         )}
       </div>

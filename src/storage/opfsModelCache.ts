@@ -31,6 +31,42 @@ export const STEM_MODEL_SPECS: Record<StemModelPrecision, StemModelSpec> = {
   },
 };
 
+export type AnalysisModelKey = 'beatThis' | 'btcChords';
+
+export interface AnalysisModelSpec {
+  key: AnalysisModelKey;
+  label: string;
+  fileName: string;
+  url: string;
+  approxBytes: number;
+  approxLabel: string;
+}
+
+export const ANALYSIS_MODEL_SPECS: Record<AnalysisModelKey, AnalysisModelSpec> = {
+  beatThis: {
+    key: 'beatThis',
+    label: 'Beat This! (Beats & Downbeats)',
+    fileName: 'beat_this_small0.onnx',
+    url: 'https://huggingface.co/nilsbc/beat-this-onnx/resolve/main/beat_this_small0.onnx',
+    approxBytes: 8_500_000,
+    approxLabel: '~8.1 MB',
+  },
+  btcChords: {
+    key: 'btcChords',
+    label: 'BTC-ISMIR19 (170-Chord Transformer)',
+    fileName: 'btc_chords.onnx',
+    url: 'https://huggingface.co/leejsool/dsmuse-models/resolve/main/btc_chords.onnx',
+    approxBytes: 13_069_786,
+    approxLabel: '~13.1 MB',
+  },
+};
+
+export interface CachedAnalysisModelInfo {
+  key: AnalysisModelKey;
+  cached: boolean;
+  bytes: number;
+}
+
 export interface CachedModelInfo {
   precision: StemModelPrecision;
   cached: boolean;
@@ -124,26 +160,58 @@ export async function clearCachedModels(precision?: StemModelPrecision): Promise
   );
 }
 
-/**
- * Loads the ONNX model buffer from OPFS, or downloads it from Hugging Face with
- * streaming progress and saves it to OPFS for subsequent sessions.
- */
-export async function ensureModelInOpfs(
-  precision: StemModelPrecision,
-  options?: {
-    signal?: AbortSignal;
-    onProgress?: (downloadedBytes: number, totalBytes: number) => void;
-  },
-): Promise<ArrayBuffer> {
-  const spec = STEM_MODEL_SPECS[precision];
+export async function getCachedAnalysisModelsInfo(): Promise<
+  Record<AnalysisModelKey, CachedAnalysisModelInfo>
+> {
+  const dir = await getModelsDir(false);
+  const readKey = async (key: AnalysisModelKey): Promise<CachedAnalysisModelInfo> => {
+    if (!dir) return { key, cached: false, bytes: 0 };
+    try {
+      const fileHandle = await dir.getFileHandle(ANALYSIS_MODEL_SPECS[key].fileName);
+      const file = await fileHandle.getFile();
+      return { key, cached: file.size > 500_000, bytes: file.size };
+    } catch {
+      return { key, cached: false, bytes: 0 };
+    }
+  };
+  const [beatThis, btcChords] = await Promise.all([
+    readKey('beatThis'),
+    readKey('btcChords'),
+  ]);
+  return { beatThis, btcChords };
+}
+
+export async function clearCachedAnalysisModels(): Promise<void> {
+  const dir = await getModelsDir(false);
+  if (!dir) return;
+  await Promise.all(
+    (['beatThis', 'btcChords'] as const).map(async (k) => {
+      try {
+        await dir.removeEntry(ANALYSIS_MODEL_SPECS[k].fileName);
+      } catch {
+        // Ignore missing entries
+      }
+    }),
+  );
+}
+
+async function ensureOpfsBinary(params: {
+  fileName: string;
+  url: string;
+  label: string;
+  approxBytes: number;
+  minValidBytes: number;
+  signal?: AbortSignal;
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+}): Promise<ArrayBuffer> {
   const dir = await getModelsDir(true);
 
   if (dir) {
     try {
-      const existingHandle = await dir.getFileHandle(spec.fileName);
+      const existingHandle = await dir.getFileHandle(params.fileName);
       const file = await existingHandle.getFile();
-      if (file.size > 1_000_000) {
-        options?.onProgress?.(file.size, file.size);
+      if (file.size > params.minValidBytes) {
+        params.onProgress?.(file.size, file.size);
         return await file.arrayBuffer();
       }
     } catch {
@@ -151,15 +219,15 @@ export async function ensureModelInOpfs(
     }
   }
 
-  const response = await fetch(spec.url, { signal: options?.signal });
+  const response = await fetch(params.url, { signal: params.signal });
   if (!response.ok || !response.body) {
     throw new Error(
-      `Failed to download ${spec.label} model (HTTP ${response.status} ${response.statusText})`,
+      `Failed to download ${params.label} (HTTP ${response.status} ${response.statusText})`,
     );
   }
 
   const contentLengthHeader = Number(response.headers.get('content-length') || 0);
-  const totalBytes = contentLengthHeader > 0 ? contentLengthHeader : spec.approxBytes;
+  const totalBytes = contentLengthHeader > 0 ? contentLengthHeader : params.approxBytes;
   const reader = response.body.getReader();
 
   let fileHandle: FileSystemFileHandle | null = null;
@@ -168,7 +236,7 @@ export async function ensureModelInOpfs(
 
   if (dir) {
     try {
-      fileHandle = await dir.getFileHandle(spec.fileName, { create: true });
+      fileHandle = await dir.getFileHandle(params.fileName, { create: true });
       if (typeof fileHandle.createWritable === 'function') {
         writable = await fileHandle.createWritable();
       }
@@ -180,7 +248,7 @@ export async function ensureModelInOpfs(
   let downloadedBytes = 0;
   try {
     while (true) {
-      if (options?.signal?.aborted) {
+      if (params.signal?.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
       const { done, value } = await reader.read();
@@ -193,7 +261,7 @@ export async function ensureModelInOpfs(
       } else {
         fallbackChunks.push(value);
       }
-      options?.onProgress?.(downloadedBytes, totalBytes);
+      params.onProgress?.(downloadedBytes, totalBytes);
     }
 
     if (writable && fileHandle) {
@@ -221,4 +289,48 @@ export async function ensureModelInOpfs(
     }
     throw err;
   }
+}
+
+/**
+ * Loads the BS-RoFormer-SW ONNX model buffer from OPFS, or downloads it from Hugging Face.
+ */
+export async function ensureModelInOpfs(
+  precision: StemModelPrecision,
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+  },
+): Promise<ArrayBuffer> {
+  const spec = STEM_MODEL_SPECS[precision];
+  return ensureOpfsBinary({
+    fileName: spec.fileName,
+    url: spec.url,
+    label: `${spec.label} model`,
+    approxBytes: spec.approxBytes,
+    minValidBytes: 1_000_000,
+    signal: options?.signal,
+    onProgress: options?.onProgress,
+  });
+}
+
+/**
+ * Loads a beat/chord analysis ONNX model buffer from OPFS, or downloads it from Hugging Face.
+ */
+export async function ensureAnalysisModelInOpfs(
+  key: AnalysisModelKey,
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+  },
+): Promise<ArrayBuffer> {
+  const spec = ANALYSIS_MODEL_SPECS[key];
+  return ensureOpfsBinary({
+    fileName: spec.fileName,
+    url: spec.url,
+    label: spec.label,
+    approxBytes: spec.approxBytes,
+    minValidBytes: 500_000,
+    signal: options?.signal,
+    onProgress: options?.onProgress,
+  });
 }

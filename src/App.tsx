@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, FileAudio, FolderOpen, Upload } from 'lucide-react';
 import { HtmlMediaAudioEngine, type StretchMode } from './audio/engine';
+import {
+  AnalysisCancelledError,
+  AnalysisRunner,
+} from './audio/analysisRunner';
 import { sanitizeEqSettings, type EqSettings } from './audio/eqPresets';
 import { mixStemsIntoBaseBuffer } from './audio/stemMixer';
 import {
@@ -16,6 +20,7 @@ import {
   generateFallbackPeaks,
 } from './audio/waveform';
 import { downloadStemWav } from './audio/wavExport';
+import { ChordsBeatsPanel } from './components/ChordsBeatsPanel';
 import { EqFilterPanel } from './components/EqFilterPanel';
 import { GlobalMemoPanel } from './components/GlobalMemoPanel';
 import { Header, type SaveStatus } from './components/Header';
@@ -28,23 +33,41 @@ import { WaveformCanvas } from './components/WaveformCanvas';
 import {
   clearAllData,
   deleteProject,
+  deleteProjectAnalysis,
   deleteProjectStems,
+  getProjectAnalysis,
   getProjectMedia,
   getProjectStems,
   getTotalMediaBytes,
   getTotalStemBytes,
   listProjects,
   saveProject,
+  saveProjectAnalysis,
   saveProjectMedia,
   saveProjectStems,
 } from './storage/db';
 import {
+  clearCachedAnalysisModels,
   clearCachedModels,
   getAllCachedModelsInfo,
+  getCachedAnalysisModelsInfo,
   getPreferredModelPrecision,
   setPreferredModelPrecision,
+  type AnalysisModelKey,
+  type CachedAnalysisModelInfo,
   type CachedModelInfo,
 } from './storage/opfsModelCache';
+import {
+  computeAgreementPct,
+  formatChordDisplay,
+  simplifyChordLabel,
+  type AnalysisAudioSource,
+  type AnalysisMode,
+  type AnalysisProgress,
+  type BeatSnapMode,
+  type ChordDisplayMode,
+  type StoredProjectAnalysis,
+} from './types/analysis';
 import {
   PROJECT_SCHEMA_VERSION,
   createDefaultEqSettings,
@@ -117,6 +140,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const engineRef = useRef<HtmlMediaAudioEngine | null>(null);
   const stemsRunnerRef = useRef<StemsRunner | null>(null);
+  const analysisRunnerRef = useRef<AnalysisRunner | null>(null);
   const mixerThrottleRef = useRef<number | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const emptyFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -138,6 +162,7 @@ export default function App() {
   const [stretchMode, setStretchMode] = useState<StretchMode>('native');
   const [isEqOpen, setIsEqOpen] = useState(false);
   const [isStemsOpen, setIsStemsOpen] = useState(false);
+  const [isAnalysisOpen, setIsAnalysisOpen] = useState(false);
   const [isDecodingWaveform, setIsDecodingWaveform] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [totalStorageBytes, setTotalStorageBytes] = useState(0);
@@ -168,6 +193,28 @@ export default function App() {
   const [stemError, setStemError] = useState<string | null>(null);
   const [waveformSource, setWaveformSource] = useState<WaveformSource>('full');
 
+  // Auto Chords & Beats analysis state
+  const [projectAnalysis, setProjectAnalysis] = useState<StoredProjectAnalysis | null>(
+    null,
+  );
+  const [analysisMode, setAnalysisMode] = useState<AnalysisMode>('hybrid');
+  const [analysisSource, setAnalysisSource] = useState<AnalysisAudioSource>('full');
+  const [analysisSnap, setAnalysisSnap] = useState<BeatSnapMode>('beat');
+  const [analysisProgress, setAnalysisProgress] = useState<AnalysisProgress | null>(
+    null,
+  );
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [isReanalyzing, setIsReanalyzing] = useState(false);
+  const [cachedAnalysisModels, setCachedAnalysisModels] = useState<
+    Record<AnalysisModelKey, CachedAnalysisModelInfo>
+  >({
+    beatThis: { key: 'beatThis', cached: false, bytes: 0 },
+    btcChords: { key: 'btcChords', cached: false, bytes: 0 },
+  });
+  const [chordDisplay, setChordDisplay] = useState<ChordDisplayMode>('extended');
+  const [showBeatGrid, setShowBeatGrid] = useState(true);
+  const [showChordLane, setShowChordLane] = useState(true);
+
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [modal, setModal] = useState<ActiveModalType>(null);
   const [pendingRemoveId, setPendingRemoveId] = useState<string | null>(null);
@@ -197,8 +244,12 @@ export default function App() {
 
   const refreshCachedModels = useCallback(async () => {
     try {
-      const info = await getAllCachedModelsInfo();
-      setCachedModels(info);
+      const [stemInfo, analysisInfo] = await Promise.all([
+        getAllCachedModelsInfo(),
+        getCachedAnalysisModelsInfo(),
+      ]);
+      setCachedModels(stemInfo);
+      setCachedAnalysisModels(analysisInfo);
     } catch {
       // Ignore OPFS inspection errors
     }
@@ -263,9 +314,14 @@ export default function App() {
 
       engine.unload();
       stemsRunnerRef.current?.cancel();
+      analysisRunnerRef.current?.cancel();
       setStemProgress(null);
       setStemError(null);
       setProjectStems(null);
+      setAnalysisProgress(null);
+      setAnalysisError(null);
+      setProjectAnalysis(null);
+      setIsReanalyzing(false);
       const defaultMixer = createDefaultStemMixerState();
       setStemMixer(defaultMixer);
       setAppliedStemMixer(defaultMixer);
@@ -300,11 +356,23 @@ export default function App() {
         engine.seek(targetTime);
         setCurrentTime(targetTime);
 
-        // Restore cached AI stems for this project if present
-        const savedStems = await getProjectStems(proj.id).catch(() => null);
+        // Restore cached AI stems and Beat/Chord analysis for this project if present
+        const [savedStems, savedAnalysis] = await Promise.all([
+          getProjectStems(proj.id).catch(() => null),
+          getProjectAnalysis(proj.id).catch(() => null),
+        ]);
         if (savedStems && activeProjectRef.current?.id === proj.id) {
           setProjectStems(savedStems);
+          setAnalysisSource((prev) => (prev === 'full' ? 'harmonic' : prev));
           await engine.setStemBuffers(savedStems, defaultMixer);
+        } else if (activeProjectRef.current?.id === proj.id) {
+          setAnalysisSource('full');
+        }
+        if (savedAnalysis && activeProjectRef.current?.id === proj.id) {
+          setProjectAnalysis(savedAnalysis);
+          setAnalysisMode(savedAnalysis.mode);
+          setAnalysisSource(savedAnalysis.source);
+          setAnalysisSnap(savedAnalysis.snapMode);
         }
 
         // Upgrade older saved projects to higher-resolution 4096 waveform peaks automatically
@@ -373,6 +441,8 @@ export default function App() {
     engineRef.current = engine;
     const stemsRunner = new StemsRunner();
     stemsRunnerRef.current = stemsRunner;
+    const analysisRunner = new AnalysisRunner();
+    analysisRunnerRef.current = analysisRunner;
 
     void detectWebGpuSupport().then(setWebGpuSupport);
     void refreshCachedModels();
@@ -405,6 +475,8 @@ export default function App() {
       if (mixerThrottleRef.current) window.clearTimeout(mixerThrottleRef.current);
       stemsRunner.dispose();
       stemsRunnerRef.current = null;
+      analysisRunner.dispose();
+      analysisRunnerRef.current = null;
       engine.destroy();
       engineRef.current = null;
     };
@@ -495,6 +567,7 @@ export default function App() {
 
         await saveProjectMedia(projectId, file);
         await deleteProjectStems(projectId).catch(() => {});
+        await deleteProjectAnalysis(projectId).catch(() => {});
         await saveProject(record);
 
         const defaultMixer = createDefaultStemMixerState();
@@ -504,6 +577,11 @@ export default function App() {
         setWaveformSource('full');
         setStemProgress(null);
         setStemError(null);
+        setProjectAnalysis(null);
+        setAnalysisProgress(null);
+        setAnalysisError(null);
+        setAnalysisSource('full');
+        setIsReanalyzing(false);
 
         const seekTime = existing ? clamp(existing.lastTime, 0, info.duration || 0) : 0;
         engine.seek(seekTime);
@@ -801,6 +879,220 @@ export default function App() {
     showToast('Cleared cached AI models from OPFS');
   }, [refreshCachedModels, showToast]);
 
+  // Auto Chords & Beats Analysis Handlers
+  const handleRunAnalysis = useCallback(
+    async (snapOverride?: BeatSnapMode) => {
+      const proj = activeProjectRef.current;
+      const engine = engineRef.current;
+      const runner = analysisRunnerRef.current;
+      if (!proj || !engine || !runner) return;
+
+      const pcm = engine.getOriginalPcm();
+      if (!pcm) {
+        showToast('Decoded PCM audio is required for chord & beat analysis.');
+        return;
+      }
+
+      const activeSnap = snapOverride ?? analysisSnap;
+      const effectiveSource: AnalysisAudioSource =
+        projectStems && (analysisSource === 'harmonic' || analysisSource === 'guitar')
+          ? analysisSource
+          : 'full';
+
+      let chordLeft = pcm.left;
+      let chordRight = pcm.right;
+
+      if (effectiveSource === 'harmonic' && projectStems) {
+        const [hl, hr] = mixStemsIntoBaseBuffer(
+          [pcm.left, pcm.right],
+          projectStems,
+          { guitar: 1, bass: 1, drums: 0, vocals: 0, piano: 1, other: 1 },
+          pcm.sampleRate,
+        );
+        chordLeft = hl;
+        chordRight = hr;
+      } else if (effectiveSource === 'guitar' && projectStems) {
+        const [gl, gr] = mixStemsIntoBaseBuffer(
+          [pcm.left, pcm.right],
+          projectStems,
+          { guitar: 1, bass: 0, drums: 0, vocals: 0, piano: 0, other: 0 },
+          pcm.sampleRate,
+        );
+        chordLeft = gl;
+        chordRight = gr;
+      }
+
+      setIsAnalysisOpen(true);
+      setIsReanalyzing(false);
+      setAnalysisError(null);
+      setAnalysisProgress({
+        phase: 'beats',
+        mode: analysisMode,
+        source: effectiveSource,
+        message: 'Starting audio analysis...',
+        progress: 0.05,
+      });
+
+      try {
+        const result = await runner.analyzeAudio({
+          projectId: proj.id,
+          mode: analysisMode,
+          source: effectiveSource,
+          snapMode: activeSnap,
+          beatSampleRate: pcm.sampleRate,
+          beatLeft: pcm.left,
+          beatRight: pcm.right,
+          chordSampleRate: pcm.sampleRate,
+          chordLeft,
+          chordRight,
+          onProgress: (prog) => {
+            if (activeProjectRef.current?.id === proj.id) {
+              setAnalysisProgress(prog);
+            }
+          },
+        });
+
+        await refreshCachedModels();
+        if (activeProjectRef.current?.id !== proj.id) return;
+
+        await saveProjectAnalysis(result);
+        setProjectAnalysis(result);
+        setAnalysisProgress(null);
+        setShowBeatGrid(true);
+        setShowChordLane(true);
+        showToast(
+          `Detected ${result.bpm} BPM · Key ${result.key} ${result.keyMode} · ${result.chords.length} chords`,
+        );
+      } catch (err) {
+        setAnalysisProgress(null);
+        if (err instanceof AnalysisCancelledError) {
+          showToast('Beat & chord analysis cancelled');
+          return;
+        }
+        const msg =
+          err instanceof Error ? err.message : 'Beat & chord analysis failed.';
+        setAnalysisError(msg);
+        showToast(msg);
+      }
+    },
+    [
+      analysisMode,
+      analysisSnap,
+      analysisSource,
+      projectStems,
+      refreshCachedModels,
+      showToast,
+    ],
+  );
+
+  const handleCancelAnalysis = useCallback(() => {
+    analysisRunnerRef.current?.cancel();
+  }, []);
+
+  const handleChangeAnalysisSnap = useCallback(
+    (nextSnap: BeatSnapMode) => {
+      setAnalysisSnap(nextSnap);
+      if (projectAnalysis) {
+        void handleRunAnalysis(nextSnap);
+      }
+    },
+    [handleRunAnalysis, projectAnalysis],
+  );
+
+  const handleUpdateChordSegment = useCallback(
+    (segmentId: string, nextLabel: string) => {
+      setProjectAnalysis((prev) => {
+        if (!prev) return prev;
+        const nextChords = prev.chords.map((seg) =>
+          seg.id === segmentId
+            ? {
+                ...seg,
+                label: nextLabel,
+                simpleLabel: simplifyChordLabel(nextLabel),
+                customLabel: nextLabel,
+                agree: true,
+              }
+            : seg,
+        );
+        const updated: StoredProjectAnalysis = {
+          ...prev,
+          chords: nextChords,
+          agreementPct: computeAgreementPct(nextChords),
+        };
+        void saveProjectAnalysis(updated);
+        return updated;
+      });
+    },
+    [],
+  );
+
+  const handleFillKeyBpmToMemo = useCallback(() => {
+    if (!projectAnalysis) return;
+    updateActiveProject(
+      (prev) => ({
+        ...prev,
+        memo: {
+          ...prev.memo,
+          key: projectAnalysis.key,
+          mode: projectAnalysis.keyMode,
+          bpm: String(projectAnalysis.bpm),
+        },
+      }),
+      true,
+    );
+    showToast(
+      `Updated Global Memo: ${projectAnalysis.key} ${projectAnalysis.keyMode} · ${projectAnalysis.bpm} BPM`,
+    );
+  }, [projectAnalysis, showToast, updateActiveProject]);
+
+  const handleCopyChordsToLabels = useCallback(() => {
+    if (!projectAnalysis) return;
+    const validChords = projectAnalysis.chords.filter(
+      (c) => formatChordDisplay(c, chordDisplay) !== 'N',
+    );
+    if (validChords.length === 0) {
+      showToast('No non-empty chords to copy into labels.');
+      return;
+    }
+
+    updateActiveProject((prev) => {
+      const merged = [...prev.labels];
+      for (const seg of validChords) {
+        const text = formatChordDisplay(seg, chordDisplay);
+        const t = Number(seg.start.toFixed(2));
+        const duplicate = merged.some(
+          (l) => Math.abs(l.time - t) < 0.25 && l.text === text,
+        );
+        if (!duplicate) {
+          merged.push({
+            id: `lbl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            time: t,
+            text,
+          });
+        }
+      }
+      merged.sort((a, b) => a.time - b.time);
+      return { ...prev, labels: merged };
+    }, true);
+    showToast(`Copied ${validChords.length} chord cues into Timestamp Labels`);
+  }, [chordDisplay, projectAnalysis, showToast, updateActiveProject]);
+
+  const handleClearAnalysis = useCallback(async () => {
+    const proj = activeProjectRef.current;
+    if (!proj) return;
+    await deleteProjectAnalysis(proj.id);
+    setProjectAnalysis(null);
+    setIsReanalyzing(false);
+    setAnalysisError(null);
+    showToast('Cleared beat & chord analysis for this track');
+  }, [showToast]);
+
+  const handleClearAnalysisModels = useCallback(async () => {
+    await clearCachedAnalysisModels();
+    await refreshCachedModels();
+    showToast('Cleared cached Beat This! & BTC models from OPFS');
+  }, [refreshCachedModels, showToast]);
+
   const displayedPeaks = useMemo(() => {
     if (!activeProject) return [];
     if (!projectStems || waveformSource === 'full') {
@@ -943,8 +1235,10 @@ export default function App() {
 
       if (wasActive) {
         setProjectStems(null);
+        setProjectAnalysis(null);
         setWaveformSource('full');
         setIsStemsOpen(false);
+        setIsAnalysisOpen(false);
         if (remaining.length > 0) {
           await loadProjectIntoEngine(remaining[0]);
         } else {
@@ -972,14 +1266,19 @@ export default function App() {
   const handleConfirmClearAll = useCallback(async () => {
     engineRef.current?.unload();
     stemsRunnerRef.current?.cancel();
+    analysisRunnerRef.current?.cancel();
     await clearAllData();
     setProjects([]);
     setTotalStorageBytes(0);
     setProjectStems(null);
+    setProjectAnalysis(null);
     setWaveformSource('full');
     setStemProgress(null);
     setStemError(null);
+    setAnalysisProgress(null);
+    setAnalysisError(null);
     setIsStemsOpen(false);
+    setIsAnalysisOpen(false);
     setActiveProject(null);
     activeProjectRef.current = null;
     setHasMediaBlob(false);
@@ -1360,10 +1659,22 @@ export default function App() {
                 stemScope={projectStems?.scope}
                 stemRangeStart={projectStems?.rangeStart}
                 stemRangeEnd={projectStems?.rangeEnd}
+                analysis={projectAnalysis}
+                isAnalysisOpen={isAnalysisOpen}
+                chordDisplay={chordDisplay}
+                showBeatGrid={showBeatGrid}
+                showChordLane={showChordLane}
                 disabled={!hasMediaBlob}
                 onToggleEq={() => setIsEqOpen((v) => !v)}
                 onToggleStems={() => setIsStemsOpen((v) => !v)}
+                onToggleAnalysis={() => setIsAnalysisOpen((v) => !v)}
                 onChangeWaveformSource={setWaveformSource}
+                onChangeChordDisplay={setChordDisplay}
+                onToggleBeatGrid={() => setShowBeatGrid((v) => !v)}
+                onToggleChordLane={() => setShowChordLane((v) => !v)}
+                onUpdateChordSegment={handleUpdateChordSegment}
+                onFillKeyBpmToMemo={handleFillKeyBpmToMemo}
+                onCopyChordsToLabels={handleCopyChordsToLabels}
                 onSeek={handleSeek}
                 onUpdateLoop={updateLoop}
               />
@@ -1387,6 +1698,31 @@ export default function App() {
                 onSetSpeed={handleSetSpeed}
                 onSetPitch={handleSetPitch}
               />
+
+              {isAnalysisOpen && (
+                <ChordsBeatsPanel
+                  analysis={projectAnalysis}
+                  mode={analysisMode}
+                  source={analysisSource}
+                  snapMode={analysisSnap}
+                  hasStems={Boolean(projectStems)}
+                  isWasmAudioReady={stretchMode === 'wasm' && hasMediaBlob}
+                  cachedModels={cachedAnalysisModels}
+                  webGpuSupport={webGpuSupport}
+                  progress={analysisProgress}
+                  errorMessage={analysisError}
+                  isReanalyzing={isReanalyzing}
+                  onChangeMode={setAnalysisMode}
+                  onChangeSource={setAnalysisSource}
+                  onChangeSnap={handleChangeAnalysisSnap}
+                  onAnalyze={() => void handleRunAnalysis()}
+                  onCancel={handleCancelAnalysis}
+                  onStartReanalyze={() => setIsReanalyzing(true)}
+                  onCancelReanalyze={() => setIsReanalyzing(false)}
+                  onClearAnalysis={() => void handleClearAnalysis()}
+                  onClearAnalysisModels={() => void handleClearAnalysisModels()}
+                />
+              )}
 
               {isStemsOpen && (
                 <StemsPanel
