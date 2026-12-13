@@ -1,11 +1,22 @@
+import SignalsmithStretch, { type StretchNode } from 'signalsmith-stretch';
 import type { LoopRegion } from '../types/project';
+import { clamp } from '../utils/time';
+import { WebAudioDspChain } from './dspChain';
+import { createDefaultEqSettings, type EqSettings } from './eqPresets';
+import { DEFAULT_BAR_COUNT, downsampleChannelData } from './waveform';
 
 /** Track identifier reserved for future multi-stem AI separation (e.g. vocals, guitar, bass, drums). */
 export type StemTrackId = 'mix';
 
+export type StretchMode = 'wasm' | 'native';
+
 export interface MediaLoadInfo {
   duration: number;
   hasVideo: boolean;
+  stretchMode: StretchMode;
+  decodedPeaks?: number[];
+  sampleRate?: number;
+  channels?: number;
 }
 
 export interface AudioEngineCallbacks {
@@ -17,8 +28,8 @@ export interface AudioEngineCallbacks {
 
 /**
  * Extensible playback engine contract.
- * v1 wraps HTMLMediaElement with pitch-preserving speed control;
- * future WASM stem/time-stretch engines can implement this same interface.
+ * Primary mode runs Signalsmith Stretch (WASM + AudioWorklet) through WebAudioDspChain,
+ * with automatic fallback to HTMLMediaElement when a container codec isn't Web Audio decodable.
  */
 export interface AudioEngineInterface {
   attachMediaElement(element: HTMLVideoElement | null): void;
@@ -29,10 +40,13 @@ export interface AudioEngineInterface {
   togglePlay(): Promise<void>;
   seek(seconds: number): void;
   setPlaybackRate(rate: number): void;
+  setPitchSemitones(semitones: number): void;
+  setEqSettings(eq: EqSettings): void;
   setLoop(loop: LoopRegion): void;
   getCurrentTime(): number;
   getDuration(): number;
   hasVideo(): boolean;
+  getStretchMode(): StretchMode;
   getMediaElement(): HTMLVideoElement | null;
   destroy(): void;
 }
@@ -45,8 +59,23 @@ interface PitchPreservingMediaElement extends HTMLVideoElement {
 export class HtmlMediaAudioEngine implements AudioEngineInterface {
   private mediaEl: PitchPreservingMediaElement | null = null;
   private objectUrl: string | null = null;
+  private audioCtx: AudioContext | null = null;
+  private dspChain: WebAudioDspChain | null = null;
+  private mediaSourceNode: MediaElementAudioSourceNode | null = null;
+  private stretchNode: StretchNode | null = null;
+
+  private stretchMode: StretchMode = 'native';
   private loop: LoopRegion = { a: null, b: null, enabled: false };
   private playbackRate = 1;
+  private pitchSemitones = 0;
+  private eqSettings: EqSettings = createDefaultEqSettings();
+
+  private wasmDuration = 0;
+  private wasmPlaying = false;
+  private wasmAnchorInputTime = 0;
+  private wasmAnchorCtxTime = 0;
+  private loadSequence = 0;
+
   private rafId: number | null = null;
   private callbacks: AudioEngineCallbacks;
   private boundCleanup: (() => void) | null = null;
@@ -70,24 +99,29 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
     this.applyPitchLock(media);
 
     const handlePlay = () => {
+      if (this.stretchMode !== 'native') return;
       this.callbacks.onPlayStateChange?.(true);
-      this.startLoopMonitor();
+      this.startNativeMonitor();
     };
     const handlePause = () => {
+      if (this.stretchMode !== 'native') return;
       this.callbacks.onPlayStateChange?.(false);
-      this.stopLoopMonitor();
+      this.stopMonitor();
       this.callbacks.onTimeUpdate?.(media.currentTime || 0);
     };
     const handleEnded = () => {
+      if (this.stretchMode !== 'native') return;
       this.callbacks.onPlayStateChange?.(false);
-      this.stopLoopMonitor();
+      this.stopMonitor();
       this.callbacks.onEnded?.();
     };
     const handleTimeUpdate = () => {
-      this.enforceLoop();
+      if (this.stretchMode !== 'native') return;
+      this.enforceNativeLoop();
       this.callbacks.onTimeUpdate?.(media.currentTime || 0);
     };
     const handleError = () => {
+      if (this.stretchMode !== 'native') return;
       if (media.error && this.objectUrl) {
         this.callbacks.onError?.('Browser could not decode this media format.');
       }
@@ -108,6 +142,23 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
     };
   }
 
+  private ensureAudioGraph(): { ctx: AudioContext; dspChain: WebAudioDspChain } | null {
+    if (this.audioCtx && this.dspChain) {
+      return { ctx: this.audioCtx, dspChain: this.dspChain };
+    }
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return null;
+
+    const ctx = new AudioCtx();
+    const dspChain = new WebAudioDspChain(ctx);
+    dspChain.applySettings(this.eqSettings);
+    this.audioCtx = ctx;
+    this.dspChain = dspChain;
+    return { ctx, dspChain };
+  }
+
   private applyPitchLock(media: PitchPreservingMediaElement): void {
     media.preservesPitch = true;
     media.mozPreservesPitch = true;
@@ -115,72 +166,263 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
     media.playbackRate = this.playbackRate;
   }
 
-  private enforceLoop(): void {
+  private hasValidLoop(): boolean {
+    return (
+      this.loop.enabled &&
+      this.loop.a !== null &&
+      this.loop.b !== null &&
+      this.loop.b > this.loop.a
+    );
+  }
+
+  private enforceNativeLoop(): void {
     const media = this.mediaEl;
     if (!media) return;
-    const { a, b, enabled } = this.loop;
-    if (enabled && a !== null && b !== null && b > a && media.currentTime >= b) {
-      media.currentTime = a;
+    if (this.hasValidLoop() && media.currentTime >= this.loop.b!) {
+      media.currentTime = this.loop.a!;
     }
   }
 
-  private startLoopMonitor(): void {
-    this.stopLoopMonitor();
+  private getWasmPlayhead(): number {
+    if (!this.wasmPlaying || !this.audioCtx) {
+      return this.wasmAnchorInputTime;
+    }
+    const elapsed = Math.max(0, this.audioCtx.currentTime - this.wasmAnchorCtxTime);
+    let t = this.wasmAnchorInputTime + elapsed * this.playbackRate;
+    if (this.hasValidLoop()) {
+      const a = this.loop.a!;
+      const b = this.loop.b!;
+      if (t >= b) {
+        t = a + ((t - a) % (b - a));
+      }
+    } else if (this.wasmDuration > 0 && t >= this.wasmDuration) {
+      t = this.wasmDuration;
+    }
+    return t;
+  }
+
+  private commitWasmAnchor(inputTime: number, playing: boolean): void {
+    this.wasmAnchorInputTime = inputTime;
+    this.wasmAnchorCtxTime = this.audioCtx?.currentTime ?? 0;
+    this.wasmPlaying = playing;
+  }
+
+  private syncWasmSchedule(active: boolean, inputTime: number): void {
+    if (!this.stretchNode) return;
+    const loopActive = this.hasValidLoop();
+    void this.stretchNode.schedule({
+      active,
+      input: inputTime,
+      rate: this.playbackRate,
+      semitones: this.pitchSemitones,
+      loopStart: loopActive ? this.loop.a! : 0,
+      loopEnd: loopActive ? this.loop.b! : 0,
+    });
+  }
+
+  private startNativeMonitor(): void {
+    this.stopMonitor();
     const step = () => {
       const media = this.mediaEl;
-      if (!media || media.paused) {
+      if (!media || media.paused || this.stretchMode !== 'native') {
         this.rafId = null;
         return;
       }
-      this.enforceLoop();
+      this.enforceNativeLoop();
       this.callbacks.onTimeUpdate?.(media.currentTime || 0);
       this.rafId = requestAnimationFrame(step);
     };
     this.rafId = requestAnimationFrame(step);
   }
 
-  private stopLoopMonitor(): void {
+  private startWasmMonitor(): void {
+    this.stopMonitor();
+    const step = () => {
+      if (!this.wasmPlaying || this.stretchMode !== 'wasm') {
+        this.rafId = null;
+        return;
+      }
+
+      const t = this.getWasmPlayhead();
+      const loopActive = this.hasValidLoop();
+
+      if (!loopActive && this.wasmDuration > 0 && t >= this.wasmDuration) {
+        this.commitWasmAnchor(this.wasmDuration, false);
+        this.syncWasmSchedule(false, this.wasmDuration);
+        if (this.mediaEl) this.mediaEl.pause();
+        this.stopMonitor();
+        this.callbacks.onPlayStateChange?.(false);
+        this.callbacks.onTimeUpdate?.(this.wasmDuration);
+        this.callbacks.onEnded?.();
+        return;
+      }
+
+      // Gently keep muted video frame-synced without disturbing audio
+      const media = this.mediaEl;
+      if (media && this.hasVideo() && !media.paused) {
+        if (Math.abs(media.currentTime - t) > 0.15) {
+          media.currentTime = t;
+        }
+      }
+
+      this.callbacks.onTimeUpdate?.(t);
+      this.rafId = requestAnimationFrame(step);
+    };
+    this.rafId = requestAnimationFrame(step);
+  }
+
+  private stopMonitor(): void {
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
   }
 
-  loadBlob(blob: Blob): Promise<MediaLoadInfo> {
+  private teardownStretchNode(): void {
+    if (!this.stretchNode) return;
+    const node = this.stretchNode;
+    this.stretchNode = null;
+    try {
+      void node.schedule({ active: false }).catch(() => {});
+      void node.dropBuffers().catch(() => {});
+      node.disconnect();
+    } catch {
+      // Ignore cleanup errors on already-disposed nodes
+    }
+  }
+
+  async loadBlob(blob: Blob): Promise<MediaLoadInfo> {
     const media = this.mediaEl;
     if (!media) {
-      return Promise.reject(new Error('Media element is not mounted.'));
+      throw new Error('Media element is not mounted.');
     }
 
+    const token = ++this.loadSequence;
     this.pause();
+    this.stopMonitor();
+    this.teardownStretchNode();
     this.revokeObjectUrl();
 
     const url = URL.createObjectURL(blob);
     this.objectUrl = url;
 
-    return new Promise<MediaLoadInfo>((resolve, reject) => {
-      const onLoaded = () => {
-        cleanup();
-        this.applyPitchLock(media);
-        resolve({
-          duration: Number.isFinite(media.duration) ? media.duration : 0,
-          hasVideo: media.videoWidth > 0 && media.videoHeight > 0,
-        });
-      };
-      const onErr = () => {
-        cleanup();
-        reject(new Error('Unable to load audio/video file in this browser.'));
-      };
-      const cleanup = () => {
-        media.removeEventListener('loadedmetadata', onLoaded);
-        media.removeEventListener('error', onErr);
-      };
+    const mediaInfo = await new Promise<{ duration: number; hasVideo: boolean }>(
+      (resolve, reject) => {
+        const onLoaded = () => {
+          cleanup();
+          resolve({
+            duration: Number.isFinite(media.duration) ? media.duration : 0,
+            hasVideo: media.videoWidth > 0 && media.videoHeight > 0,
+          });
+        };
+        const onErr = () => {
+          cleanup();
+          reject(new Error('Unable to load audio/video file in this browser.'));
+        };
+        const cleanup = () => {
+          media.removeEventListener('loadedmetadata', onLoaded);
+          media.removeEventListener('error', onErr);
+        };
 
-      media.addEventListener('loadedmetadata', onLoaded);
-      media.addEventListener('error', onErr);
-      media.src = url;
-      media.load();
-    });
+        media.addEventListener('loadedmetadata', onLoaded);
+        media.addEventListener('error', onErr);
+        media.src = url;
+        media.load();
+      },
+    );
+
+    if (token !== this.loadSequence) {
+      throw new Error('Media load superseded.');
+    }
+
+    const graph = this.ensureAudioGraph();
+    if (graph) {
+      try {
+        const arrayBuffer = await blob.arrayBuffer();
+        const audioBuffer = await graph.ctx.decodeAudioData(arrayBuffer);
+        if (token !== this.loadSequence) {
+          throw new Error('Media load superseded.');
+        }
+
+        const channels: Float32Array[] = [];
+        for (let c = 0; c < audioBuffer.numberOfChannels; c++) {
+          channels.push(audioBuffer.getChannelData(c));
+        }
+        const decodedPeaks = downsampleChannelData(channels, DEFAULT_BAR_COUNT);
+
+        const stretchPromise = SignalsmithStretch(graph.ctx, {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [2],
+        });
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          window.setTimeout(() => reject(new Error('WASM stretch init timeout')), 5000);
+        });
+        const stretchNode = await Promise.race([stretchPromise, timeoutPromise]);
+
+        if (token !== this.loadSequence) {
+          try {
+            stretchNode.disconnect();
+          } catch {
+            // Ignore
+          }
+          throw new Error('Media load superseded.');
+        }
+
+        const transferChannels = channels.map((ch) => new Float32Array(ch));
+        await stretchNode.addBuffers(
+          transferChannels,
+          transferChannels.map((ch) => ch.buffer),
+        );
+
+        stretchNode.connect(graph.dspChain.input);
+        this.stretchNode = stretchNode;
+        this.stretchMode = 'wasm';
+        this.wasmDuration = audioBuffer.duration || mediaInfo.duration;
+        this.commitWasmAnchor(0, false);
+        this.syncWasmSchedule(false, 0);
+
+        // Mute HTML video so only the WASM + EQ DSP chain outputs audio
+        media.muted = true;
+        media.playbackRate = this.playbackRate;
+
+        return {
+          duration: this.wasmDuration,
+          hasVideo: mediaInfo.hasVideo,
+          stretchMode: 'wasm',
+          decodedPeaks,
+          sampleRate: audioBuffer.sampleRate,
+          channels: audioBuffer.numberOfChannels,
+        };
+      } catch (err) {
+        if (err instanceof Error && err.message === 'Media load superseded.') {
+          throw err;
+        }
+        this.teardownStretchNode();
+      }
+    }
+
+    // Native fallback mode (routes through Web Audio DSP chain if AudioContext is available)
+    this.stretchMode = 'native';
+    this.wasmDuration = mediaInfo.duration;
+    this.wasmPlaying = false;
+    media.muted = false;
+    this.applyPitchLock(media);
+
+    if (graph && !this.mediaSourceNode) {
+      try {
+        this.mediaSourceNode = graph.ctx.createMediaElementSource(media);
+        this.mediaSourceNode.connect(graph.dspChain.input);
+      } catch {
+        // If createMediaElementSource fails, native audio plays directly
+      }
+    }
+
+    return {
+      duration: mediaInfo.duration,
+      hasVideo: mediaInfo.hasVideo,
+      stretchMode: 'native',
+    };
   }
 
   private revokeObjectUrl(): void {
@@ -191,8 +433,15 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   }
 
   unload(): void {
+    this.loadSequence++;
     this.pause();
-    this.stopLoopMonitor();
+    this.stopMonitor();
+    this.teardownStretchNode();
+    this.wasmDuration = 0;
+    this.wasmPlaying = false;
+    this.wasmAnchorInputTime = 0;
+    this.stretchMode = 'native';
+
     if (this.mediaEl) {
       this.mediaEl.removeAttribute('src');
       this.mediaEl.load();
@@ -202,17 +451,60 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
 
   async play(): Promise<void> {
     if (!this.mediaEl || !this.objectUrl) return;
+    if (this.audioCtx && this.audioCtx.state === 'suspended') {
+      await this.audioCtx.resume();
+    }
+
+    if (this.stretchMode === 'wasm' && this.stretchNode) {
+      let startAt = this.wasmAnchorInputTime;
+      if (!this.hasValidLoop() && this.wasmDuration > 0 && startAt >= this.wasmDuration - 0.02) {
+        startAt = 0;
+      }
+      this.commitWasmAnchor(startAt, true);
+      this.syncWasmSchedule(true, startAt);
+
+      if (this.hasVideo()) {
+        this.mediaEl.muted = true;
+        this.mediaEl.playbackRate = this.playbackRate;
+        this.mediaEl.currentTime = startAt;
+        void this.mediaEl.play().catch(() => {});
+      }
+
+      this.callbacks.onPlayStateChange?.(true);
+      this.startWasmMonitor();
+      return;
+    }
+
     this.applyPitchLock(this.mediaEl);
     await this.mediaEl.play();
   }
 
   pause(): void {
-    if (!this.mediaEl) return;
-    this.mediaEl.pause();
+    if (this.stretchMode === 'wasm' && this.stretchNode) {
+      const nowT = this.getWasmPlayhead();
+      this.commitWasmAnchor(nowT, false);
+      this.syncWasmSchedule(false, nowT);
+      this.mediaEl?.pause();
+      this.stopMonitor();
+      this.callbacks.onPlayStateChange?.(false);
+      this.callbacks.onTimeUpdate?.(nowT);
+      return;
+    }
+
+    this.mediaEl?.pause();
   }
 
   async togglePlay(): Promise<void> {
     if (!this.mediaEl || !this.objectUrl) return;
+    if (this.stretchMode === 'wasm') {
+      if (this.wasmPlaying) {
+        this.pause();
+      } else {
+        await this.play();
+      }
+      return;
+    }
+
     if (this.mediaEl.paused) {
       await this.play();
     } else {
@@ -223,27 +515,80 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   seek(seconds: number): void {
     if (!this.mediaEl || !this.objectUrl) return;
     const dur = this.getDuration();
-    const clamped = dur > 0 ? Math.max(0, Math.min(dur, seconds)) : Math.max(0, seconds);
+    const clamped = dur > 0 ? clamp(seconds, 0, dur) : Math.max(0, seconds);
+
+    if (this.stretchMode === 'wasm' && this.stretchNode) {
+      this.commitWasmAnchor(clamped, this.wasmPlaying);
+      this.syncWasmSchedule(this.wasmPlaying, clamped);
+      if (this.hasVideo()) {
+        this.mediaEl.currentTime = clamped;
+      }
+      this.callbacks.onTimeUpdate?.(clamped);
+      return;
+    }
+
     this.mediaEl.currentTime = clamped;
     this.callbacks.onTimeUpdate?.(clamped);
   }
 
   setPlaybackRate(rate: number): void {
-    this.playbackRate = Math.max(0.25, Math.min(1.5, rate));
+    const nextRate = clamp(rate, 0.25, 1.5);
+    if (this.stretchMode === 'wasm' && this.stretchNode) {
+      const cur = this.getWasmPlayhead();
+      this.playbackRate = nextRate;
+      this.commitWasmAnchor(cur, this.wasmPlaying);
+      this.syncWasmSchedule(this.wasmPlaying, cur);
+      if (this.mediaEl && this.hasVideo()) {
+        this.mediaEl.playbackRate = nextRate;
+      }
+      return;
+    }
+
+    this.playbackRate = nextRate;
     if (this.mediaEl) {
       this.applyPitchLock(this.mediaEl);
     }
   }
 
+  setPitchSemitones(semitones: number): void {
+    const nextPitch = clamp(Math.round(semitones), -6, 6);
+    if (this.stretchMode === 'wasm' && this.stretchNode) {
+      const cur = this.getWasmPlayhead();
+      this.pitchSemitones = nextPitch;
+      this.commitWasmAnchor(cur, this.wasmPlaying);
+      this.syncWasmSchedule(this.wasmPlaying, cur);
+      return;
+    }
+    this.pitchSemitones = nextPitch;
+  }
+
+  setEqSettings(eq: EqSettings): void {
+    this.eqSettings = eq;
+    this.dspChain?.applySettings(eq);
+  }
+
   setLoop(loop: LoopRegion): void {
+    if (this.stretchMode === 'wasm' && this.stretchNode) {
+      const cur = this.getWasmPlayhead();
+      this.loop = { ...loop };
+      this.commitWasmAnchor(cur, this.wasmPlaying);
+      this.syncWasmSchedule(this.wasmPlaying, cur);
+      return;
+    }
     this.loop = { ...loop };
   }
 
   getCurrentTime(): number {
+    if (this.stretchMode === 'wasm') {
+      return this.getWasmPlayhead();
+    }
     return this.mediaEl?.currentTime ?? 0;
   }
 
   getDuration(): number {
+    if (this.stretchMode === 'wasm' && this.wasmDuration > 0) {
+      return this.wasmDuration;
+    }
     const dur = this.mediaEl?.duration ?? 0;
     return Number.isFinite(dur) ? dur : 0;
   }
@@ -251,6 +596,10 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   hasVideo(): boolean {
     if (!this.mediaEl) return false;
     return this.mediaEl.videoWidth > 0 && this.mediaEl.videoHeight > 0;
+  }
+
+  getStretchMode(): StretchMode {
+    return this.stretchMode;
   }
 
   getMediaElement(): HTMLVideoElement | null {
@@ -262,6 +611,14 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
     if (this.boundCleanup) {
       this.boundCleanup();
       this.boundCleanup = null;
+    }
+    this.mediaSourceNode?.disconnect();
+    this.mediaSourceNode = null;
+    this.dspChain?.disconnect();
+    this.dspChain = null;
+    if (this.audioCtx) {
+      void this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
     }
     this.mediaEl = null;
   }

@@ -1,4 +1,5 @@
-import { Pause, Play, Repeat, X } from 'lucide-react';
+import { Minus, Pause, Play, Plus, Repeat, X } from 'lucide-react';
+import type { StretchMode } from '../audio/engine';
 import type { LoopRegion } from '../types/project';
 import { formatTime } from '../utils/time';
 
@@ -7,6 +8,8 @@ interface TransportBarProps {
   currentTime: number;
   duration: number;
   speed: number;
+  pitchSemitones: number;
+  stretchMode: StretchMode;
   loop: LoopRegion;
   disabled?: boolean;
   onTogglePlay: () => void;
@@ -16,6 +19,7 @@ interface TransportBarProps {
   onToggleLoop: () => void;
   onClearLoop: () => void;
   onSetSpeed: (rate: number) => void;
+  onSetPitch: (semitones: number) => void;
 }
 
 const SPEED_PRESETS = [0.5, 0.75, 0.85, 1.0, 1.25];
@@ -25,6 +29,8 @@ export function TransportBar({
   currentTime,
   duration,
   speed,
+  pitchSemitones,
+  stretchMode,
   loop,
   disabled = false,
   onTogglePlay,
@@ -34,8 +40,12 @@ export function TransportBar({
   onToggleLoop,
   onClearLoop,
   onSetSpeed,
+  onSetPitch,
 }: TransportBarProps) {
   const loopReady = loop.a !== null && loop.b !== null && loop.b > loop.a;
+  const pitchDisabled = disabled || stretchMode !== 'wasm';
+  const pitchLabel =
+    pitchSemitones > 0 ? `+${pitchSemitones} st` : `${pitchSemitones} st`;
 
   return (
     <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-col xl:flex-row xl:items-center justify-between gap-3">
@@ -129,7 +139,7 @@ export function TransportBar({
         </button>
       </div>
 
-      {/* Speed (Pitch Preserved) Controls */}
+      {/* Speed & Pitch Controls */}
       <div className="flex flex-wrap items-center gap-2 bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg px-2.5 py-1.5">
         <div className="flex items-center gap-1.5">
           <span className="text-xs text-[var(--text-muted)]">Speed:</span>
@@ -167,12 +177,62 @@ export function TransportBar({
           value={speed}
           disabled={disabled}
           onChange={(e) => onSetSpeed(Number(e.target.value))}
-          className="w-24 accent-[var(--accent-primary)] cursor-pointer disabled:opacity-40"
+          className="w-20 sm:w-24 accent-[var(--accent-primary)] cursor-pointer disabled:opacity-40"
           aria-label="Playback speed"
         />
 
-        <span className="px-1.5 py-0.5 rounded text-xs bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--accent-pin)]">
-          Pitch Locked
+        {/* Semitone Pitch Shift (-6..+6) */}
+        <div
+          className="flex items-center gap-1 pl-2 border-l border-[var(--border-subtle)]"
+          title={
+            stretchMode === 'wasm'
+              ? 'Transpose pitch (-6 to +6 semitones)'
+              : 'Pitch shift requires WASM stretch mode'
+          }
+        >
+          <span className="text-xs text-[var(--text-muted)]">Pitch:</span>
+          <button
+            type="button"
+            disabled={pitchDisabled || pitchSemitones <= -6}
+            onClick={() => onSetPitch(pitchSemitones - 1)}
+            className="p-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
+            aria-label="Pitch down 1 semitone"
+          >
+            <Minus className="w-3 h-3" />
+          </button>
+          <button
+            type="button"
+            disabled={pitchDisabled}
+            onClick={() => onSetPitch(0)}
+            className={`px-1.5 py-0.5 rounded text-xs font-mono tabular-nums border cursor-pointer disabled:opacity-40 min-w-[46px] text-center ${
+              pitchSemitones !== 0
+                ? 'bg-[var(--accent-primary)]/15 border-[var(--accent-primary)] text-[var(--accent-primary)] font-semibold'
+                : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-primary)]'
+            }`}
+            title="Click to reset pitch to 0 st"
+          >
+            {pitchLabel}
+          </button>
+          <button
+            type="button"
+            disabled={pitchDisabled || pitchSemitones >= 6}
+            onClick={() => onSetPitch(pitchSemitones + 1)}
+            className="p-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
+            aria-label="Pitch up 1 semitone"
+          >
+            <Plus className="w-3 h-3" />
+          </button>
+        </div>
+
+        <span
+          className="px-1.5 py-0.5 rounded text-xs bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--accent-pin)]"
+          title={
+            stretchMode === 'wasm'
+              ? 'Signalsmith Stretch WASM spectral time-stretcher active'
+              : 'Using native browser pitch-preserving playback'
+          }
+        >
+          {stretchMode === 'wasm' ? 'WASM HQ' : 'Pitch Locked'}
         </span>
       </div>
     </div>

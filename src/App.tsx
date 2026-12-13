@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, FileAudio, FolderOpen, Upload } from 'lucide-react';
-import { HtmlMediaAudioEngine } from './audio/engine';
+import { HtmlMediaAudioEngine, type StretchMode } from './audio/engine';
+import { sanitizeEqSettings, type EqSettings } from './audio/eqPresets';
 import { extractWaveformPeaks, generateFallbackPeaks } from './audio/waveform';
+import { EqFilterPanel } from './components/EqFilterPanel';
 import { GlobalMemoPanel } from './components/GlobalMemoPanel';
 import { Header, type SaveStatus } from './components/Header';
 import { Modals, type ActiveModalType } from './components/Modals';
@@ -20,6 +22,7 @@ import {
 } from './storage/db';
 import {
   PROJECT_SCHEMA_VERSION,
+  createDefaultEqSettings,
   createEmptyLoop,
   createEmptyMemo,
   type LoopRegion,
@@ -36,6 +39,14 @@ import {
   isLikelyVideoFile,
   isSupportedMediaFile,
 } from './utils/time';
+
+function normalizeProjectRecord(proj: ProjectRecord): ProjectRecord {
+  return {
+    ...proj,
+    pitchSemitones: typeof proj.pitchSemitones === 'number' ? clamp(Math.round(proj.pitchSemitones), -6, 6) : 0,
+    eq: sanitizeEqSettings(proj.eq),
+  };
+}
 
 export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -57,6 +68,8 @@ export default function App() {
   const [duration, setDuration] = useState(0);
   const [hasVideo, setHasVideo] = useState(false);
   const [showVideo, setShowVideo] = useState(false);
+  const [stretchMode, setStretchMode] = useState<StretchMode>('native');
+  const [isEqOpen, setIsEqOpen] = useState(false);
   const [isDecodingWaveform, setIsDecodingWaveform] = useState(false);
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
   const [totalStorageBytes, setTotalStorageBytes] = useState(0);
@@ -77,7 +90,7 @@ export default function App() {
   const refreshStorageStats = useCallback(async () => {
     try {
       const [rows, bytes] = await Promise.all([listProjects(), getTotalMediaBytes()]);
-      setProjects(rows);
+      setProjects(rows.map(normalizeProjectRecord));
       setTotalStorageBytes(bytes);
     } catch {
       // Ignore transient storage stat errors
@@ -136,7 +149,8 @@ export default function App() {
   );
 
   const loadProjectIntoEngine = useCallback(
-    async (proj: ProjectRecord) => {
+    async (rawProj: ProjectRecord) => {
+      const proj = normalizeProjectRecord(rawProj);
       const engine = engineRef.current;
       if (!engine) return;
 
@@ -148,7 +162,10 @@ export default function App() {
       setCurrentTime(proj.lastTime || 0);
       setDuration(proj.audio.duration || 0);
       setHasVideo(proj.audio.hasVideo);
+      setStretchMode('native');
       engine.setPlaybackRate(proj.speed);
+      engine.setPitchSemitones(proj.pitchSemitones);
+      engine.setEqSettings(proj.eq);
       engine.setLoop(proj.loop);
 
       const blob = await getProjectMedia(proj.id);
@@ -160,12 +177,30 @@ export default function App() {
       try {
         const info = await engine.loadBlob(blob);
         setHasMediaBlob(true);
+        setStretchMode(info.stretchMode);
         const resolvedDuration = info.duration || proj.audio.duration || 0;
         setDuration(resolvedDuration);
         setHasVideo(info.hasVideo);
         const targetTime = clamp(proj.lastTime || 0, 0, Math.max(0, resolvedDuration));
         engine.seek(targetTime);
         setCurrentTime(targetTime);
+
+        // Upgrade older saved projects to higher-resolution 4096 waveform peaks automatically
+        if (info.decodedPeaks && info.decodedPeaks.length > proj.peaks.length) {
+          const upgraded: ProjectRecord = {
+            ...proj,
+            peaks: info.decodedPeaks,
+            audio: {
+              ...proj.audio,
+              duration: resolvedDuration,
+              sampleRate: info.sampleRate ?? proj.audio.sampleRate,
+              channels: info.channels ?? proj.audio.channels,
+            },
+          };
+          setActiveProject(upgraded);
+          activeProjectRef.current = upgraded;
+          void saveProject(upgraded);
+        }
       } catch {
         setHasMediaBlob(false);
         showToast('Saved media could not be played in this browser.');
@@ -220,10 +255,11 @@ export default function App() {
       try {
         const [rows, bytes] = await Promise.all([listProjects(), getTotalMediaBytes()]);
         if (cancelled) return;
-        setProjects(rows);
+        const normalized = rows.map(normalizeProjectRecord);
+        setProjects(normalized);
         setTotalStorageBytes(bytes);
-        if (rows.length > 0) {
-          await loadProjectIntoEngine(rows[0]);
+        if (normalized.length > 0) {
+          await loadProjectIntoEngine(normalized[0]);
         }
       } catch {
         // IndexedDB unavailable or empty
@@ -255,17 +291,28 @@ export default function App() {
       setSaveStatus('saving');
 
       try {
-        const info = await engine.loadBlob(file);
-        const fingerprint = await computeFileFingerprint(file, file.name);
-        const format = detectFormatBadge(file.name, file.type);
-        const videoFlag = info.hasVideo || isLikelyVideoFile(file.name, file.type);
         const existing =
           attachToProjectId && activeProjectRef.current?.id === attachToProjectId
             ? activeProjectRef.current
             : null;
 
-        const projectId = existing?.id ?? `proj-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        engine.setPlaybackRate(existing?.speed ?? 1.0);
+        engine.setPitchSemitones(existing?.pitchSemitones ?? 0);
+        engine.setEqSettings(existing?.eq ?? createDefaultEqSettings());
+        engine.setLoop(existing?.loop ?? createEmptyLoop());
+
+        const info = await engine.loadBlob(file);
+        const fingerprint = await computeFileFingerprint(file, file.name);
+        const format = detectFormatBadge(file.name, file.type);
+        const videoFlag = info.hasVideo || isLikelyVideoFile(file.name, file.type);
+
+        const projectId =
+          existing?.id ?? `proj-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
         const now = Date.now();
+
+        const initialPeaks =
+          info.decodedPeaks ??
+          (existing && existing.peaks.length > 0 ? existing.peaks : generateFallbackPeaks());
 
         const record: ProjectRecord = existing
           ? {
@@ -279,9 +326,10 @@ export default function App() {
                 hasVideo: videoFlag,
                 duration: info.duration || existing.audio.duration,
                 fingerprint,
+                sampleRate: info.sampleRate ?? existing.audio.sampleRate,
+                channels: info.channels ?? existing.audio.channels,
               },
-              peaks:
-                existing.peaks.length > 0 ? existing.peaks : generateFallbackPeaks(),
+              peaks: initialPeaks,
               updatedAt: now,
             }
           : {
@@ -296,10 +344,14 @@ export default function App() {
                 hasVideo: videoFlag,
                 duration: info.duration,
                 fingerprint,
+                sampleRate: info.sampleRate,
+                channels: info.channels,
               },
-              peaks: generateFallbackPeaks(),
+              peaks: initialPeaks,
               lastTime: 0,
               speed: 1.0,
+              pitchSemitones: 0,
+              eq: createDefaultEqSettings(),
               loop: createEmptyLoop(),
               memo: createEmptyMemo(),
               labels: [],
@@ -310,14 +362,13 @@ export default function App() {
         await saveProjectMedia(projectId, file);
         await saveProject(record);
 
-        engine.setPlaybackRate(record.speed);
-        engine.setLoop(record.loop);
         const seekTime = existing ? clamp(existing.lastTime, 0, info.duration || 0) : 0;
         engine.seek(seekTime);
 
         setActiveProject(record);
         activeProjectRef.current = record;
         setHasMediaBlob(true);
+        setStretchMode(info.stretchMode);
         setDuration(info.duration);
         setCurrentTime(seekTime);
         setHasVideo(videoFlag);
@@ -326,26 +377,28 @@ export default function App() {
         await refreshStorageStats();
         showToast(existing ? `Attached ${file.name}` : `Loaded ${file.name}`);
 
-        // Extract crisp waveform peaks in background
-        setIsDecodingWaveform(true);
-        const decoded = await extractWaveformPeaks(file);
-        if (decoded && activeProjectRef.current?.id === projectId) {
-          const enriched: ProjectRecord = {
-            ...activeProjectRef.current,
-            peaks: decoded.peaks,
-            audio: {
-              ...activeProjectRef.current.audio,
-              duration: decoded.duration || activeProjectRef.current.audio.duration,
-              sampleRate: decoded.sampleRate,
-              channels: decoded.channels,
-            },
-            updatedAt: Date.now(),
-          };
-          setActiveProject(enriched);
-          activeProjectRef.current = enriched;
-          if (decoded.duration > 0) setDuration(decoded.duration);
-          await saveProject(enriched);
-          await refreshStorageStats();
+        // Fallback waveform decode only if engine couldn't already provide decoded peaks
+        if (!info.decodedPeaks) {
+          setIsDecodingWaveform(true);
+          const decoded = await extractWaveformPeaks(file);
+          if (decoded && activeProjectRef.current?.id === projectId) {
+            const enriched: ProjectRecord = {
+              ...activeProjectRef.current,
+              peaks: decoded.peaks,
+              audio: {
+                ...activeProjectRef.current.audio,
+                duration: decoded.duration || activeProjectRef.current.audio.duration,
+                sampleRate: decoded.sampleRate,
+                channels: decoded.channels,
+              },
+              updatedAt: Date.now(),
+            };
+            setActiveProject(enriched);
+            activeProjectRef.current = enriched;
+            if (decoded.duration > 0) setDuration(decoded.duration);
+            await saveProject(enriched);
+            await refreshStorageStats();
+          }
         }
       } catch (err) {
         setSaveStatus('error');
@@ -357,7 +410,7 @@ export default function App() {
     [refreshStorageStats, showToast],
   );
 
-  // Playback, Loop, Speed & Label Handlers
+  // Playback, Loop, Speed, Pitch, EQ & Label Handlers
   const handleTogglePlay = useCallback(() => {
     if (!hasMediaBlob) return;
     void engineRef.current?.togglePlay();
@@ -435,6 +488,23 @@ export default function App() {
     [updateActiveProject],
   );
 
+  const handleSetPitch = useCallback(
+    (semitones: number) => {
+      const clamped = clamp(Math.round(semitones), -6, 6);
+      engineRef.current?.setPitchSemitones(clamped);
+      updateActiveProject((prev) => ({ ...prev, pitchSemitones: clamped }));
+    },
+    [updateActiveProject],
+  );
+
+  const handleEqChange = useCallback(
+    (nextEq: EqSettings) => {
+      engineRef.current?.setEqSettings(nextEq);
+      updateActiveProject((prev) => ({ ...prev, eq: nextEq }));
+    },
+    [updateActiveProject],
+  );
+
   const handleMemoChange = useCallback(
     (nextMemo: SongMemo) => {
       updateActiveProject((prev) => ({ ...prev, memo: nextMemo }));
@@ -493,9 +563,12 @@ export default function App() {
     const proj = activeProjectRef.current;
     if (!proj) return;
     const emptyLoop = createEmptyLoop();
+    const defaultEq = createDefaultEqSettings();
     engineRef.current?.pause();
     engineRef.current?.setLoop(emptyLoop);
     engineRef.current?.setPlaybackRate(1.0);
+    engineRef.current?.setPitchSemitones(0);
+    engineRef.current?.setEqSettings(defaultEq);
     engineRef.current?.seek(0);
     setCurrentTime(0);
 
@@ -504,6 +577,8 @@ export default function App() {
         ...prev,
         lastTime: 0,
         speed: 1.0,
+        pitchSemitones: 0,
+        eq: defaultEq,
         loop: emptyLoop,
         memo: createEmptyMemo(),
         labels: [],
@@ -511,7 +586,7 @@ export default function App() {
       true,
     );
     setModal(null);
-    showToast('Reset loop, memo, and timestamp labels');
+    showToast('Reset loop, EQ, memo, and timestamp labels');
   }, [showToast, updateActiveProject]);
 
   const removeProjectById = useCallback(
@@ -524,7 +599,7 @@ export default function App() {
       }
 
       await deleteProject(targetId);
-      const remaining = await listProjects();
+      const remaining = (await listProjects()).map(normalizeProjectRecord);
       const bytes = await getTotalMediaBytes();
       setProjects(remaining);
       setTotalStorageBytes(bytes);
@@ -588,7 +663,6 @@ export default function App() {
         const now = Date.now();
         const newId = `proj-${now}-${Math.random().toString(36).slice(2, 7)}`;
 
-        // If an existing local project matches the same audio fingerprint, reuse its media blob
         const matchingLocal = projects.find(
           (p) =>
             parsed.audio.fingerprint &&
@@ -605,6 +679,8 @@ export default function App() {
           peaks: matchingLocal?.peaks.length ? matchingLocal.peaks : generateFallbackPeaks(),
           lastTime: 0,
           speed: parsed.speed,
+          pitchSemitones: parsed.pitchSemitones,
+          eq: parsed.eq,
           loop: parsed.loop,
           memo: parsed.memo,
           labels: parsed.labels,
@@ -918,7 +994,7 @@ export default function App() {
               </div>
             )}
 
-            {/* Waveform + Transport Card */}
+            {/* Waveform + Transport + Collapsible EQ Card */}
             <section className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-xl p-3 sm:p-4 space-y-3">
               <WaveformCanvas
                 peaks={activeProject.peaks}
@@ -930,7 +1006,10 @@ export default function App() {
                 sampleRate={activeProject.audio.sampleRate}
                 channels={activeProject.audio.channels}
                 isDecodingWaveform={isDecodingWaveform}
+                eqEnabled={activeProject.eq.enabled}
+                isEqOpen={isEqOpen}
                 disabled={!hasMediaBlob}
+                onToggleEq={() => setIsEqOpen((v) => !v)}
                 onSeek={handleSeek}
                 onUpdateLoop={updateLoop}
               />
@@ -940,6 +1019,8 @@ export default function App() {
                 currentTime={currentTime}
                 duration={duration || activeProject.audio.duration}
                 speed={activeProject.speed}
+                pitchSemitones={activeProject.pitchSemitones}
+                stretchMode={stretchMode}
                 loop={activeProject.loop}
                 disabled={!hasMediaBlob}
                 onTogglePlay={handleTogglePlay}
@@ -949,7 +1030,12 @@ export default function App() {
                 onToggleLoop={handleToggleLoop}
                 onClearLoop={handleClearLoop}
                 onSetSpeed={handleSetSpeed}
+                onSetPitch={handleSetPitch}
               />
+
+              {isEqOpen && (
+                <EqFilterPanel eq={activeProject.eq} onChange={handleEqChange} />
+              )}
             </section>
 
             {/* Bottom Two-Column Workspace */}

@@ -1,3 +1,4 @@
+import { sanitizeEqSettings } from '../audio/eqPresets';
 import {
   PROJECT_SCHEMA_VERSION,
   createEmptyLoop,
@@ -17,6 +18,8 @@ export function serializeProjectForExport(project: ProjectRecord): ExportedProje
     title: project.title,
     audio: { ...project.audio },
     speed: project.speed,
+    pitchSemitones: project.pitchSemitones ?? 0,
+    eq: sanitizeEqSettings(project.eq),
     loop: { ...project.loop },
     memo: { ...project.memo },
     labels: project.labels.map((l) => ({ ...l })),
@@ -133,12 +136,15 @@ export function parseImportedProjectJson(rawText: string): ExportedProjectJson {
   const title = asString(obj.title).trim() || 'Imported Song';
   const audio = sanitizeAudioMeta(obj.audio, title);
   const speedRaw = asFiniteNumber(obj.speed) ?? 1;
+  const pitchRaw = asFiniteNumber(obj.pitchSemitones) ?? 0;
 
   return {
     schemaVersion: PROJECT_SCHEMA_VERSION,
     title,
     audio,
     speed: clamp(speedRaw, 0.25, 1.5),
+    pitchSemitones: clamp(Math.round(pitchRaw), -6, 6),
+    eq: sanitizeEqSettings(obj.eq),
     loop: sanitizeLoop(obj.loop),
     memo: sanitizeMemo(obj.memo),
     labels: sanitizeLabels(obj.labels),

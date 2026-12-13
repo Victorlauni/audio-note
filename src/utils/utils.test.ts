@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { downsampleChannelData } from '../audio/waveform';
+import { EQ_PRESETS, createDefaultEqSettings, sanitizeEqSettings } from '../audio/eqPresets';
+import { computeTimelineBars, downsampleChannelData } from '../audio/waveform';
 import { PROJECT_SCHEMA_VERSION, type ProjectRecord } from '../types/project';
 import { parseImportedProjectJson, serializeProjectForExport } from './projectJson';
 import { formatTime } from './time';
@@ -20,7 +21,7 @@ describe('formatTime', () => {
   });
 });
 
-describe('downsampleChannelData', () => {
+describe('downsampleChannelData and computeTimelineBars', () => {
   it('returns empty array for empty channels', () => {
     expect(downsampleChannelData([], 100)).toEqual([]);
     expect(downsampleChannelData([new Float32Array(0)], 100)).toEqual([]);
@@ -49,6 +50,60 @@ describe('downsampleChannelData', () => {
     expect(bars).toHaveLength(32);
     expect(bars.every((b) => b === 0.08)).toBe(true);
   });
+
+  it('keeps overlapping timeline bars identical across pan offsets (zero shimmer)', () => {
+    const peaks = Array.from({ length: 4096 }, (_, i) =>
+      Number((0.1 + 0.9 * Math.abs(Math.sin(i * 0.37))).toFixed(3)),
+    );
+    const duration = 200;
+    const winDur = 40; // 5x zoom
+    const canvasWidthPx = 800;
+
+    const viewA = computeTimelineBars(peaks, duration, 20.0, 20.0 + winDur, canvasWidthPx, 4);
+    const viewB = computeTimelineBars(peaks, duration, 23.73, 23.73 + winDur, canvasWidthPx, 4);
+
+    const mapA = new Map(viewA.bars.map((b) => [b.index, b]));
+    let overlapCount = 0;
+    for (const barB of viewB.bars) {
+      const barA = mapA.get(barB.index);
+      if (barA) {
+        overlapCount++;
+        expect(barB.amp).toBe(barA.amp);
+        expect(barB.time).toBe(barA.time);
+      }
+    }
+    expect(overlapCount).toBeGreaterThan(20);
+  });
+});
+
+describe('EQ presets and sanitization', () => {
+  it('sanitizes malformed or out-of-range EQ settings safely', () => {
+    const def = createDefaultEqSettings();
+    expect(sanitizeEqSettings(null)).toEqual(def);
+
+    const sanitized = sanitizeEqSettings({
+      enabled: true,
+      preset: 'unknown-preset',
+      hpfEnabled: true,
+      hpfFreq: 5,
+      lpfEnabled: true,
+      lpfFreq: 99000,
+      bands: [-50, 2.3, 'bad', 18, -3.7],
+    });
+
+    expect(sanitized.enabled).toBe(true);
+    expect(sanitized.preset).toBe('custom');
+    expect(sanitized.hpfFreq).toBe(20);
+    expect(sanitized.lpfFreq).toBe(20000);
+    expect(sanitized.bands).toEqual([-12, 2.5, 0, 12, -3.5]);
+  });
+
+  it('provides valid built-in EQ presets', () => {
+    expect(EQ_PRESETS.length).toBeGreaterThanOrEqual(5);
+    for (const preset of EQ_PRESETS) {
+      expect(preset.settings.bands).toHaveLength(5);
+    }
+  });
 });
 
 describe('project JSON export and import', () => {
@@ -70,6 +125,16 @@ describe('project JSON export and import', () => {
     peaks: [0.2, 0.5, 0.8],
     lastTime: 54.2,
     speed: 0.85,
+    pitchSemitones: -1,
+    eq: {
+      enabled: true,
+      preset: 'guitar',
+      hpfEnabled: true,
+      hpfFreq: 160,
+      lpfEnabled: true,
+      lpfFreq: 7000,
+      bands: [-4, -1.5, 3, 4, -2],
+    },
     loop: { a: 46, b: 68.5, enabled: true },
     memo: {
       key: 'G minor',
@@ -87,7 +152,7 @@ describe('project JSON export and import', () => {
     updatedAt: 1700000001000,
   };
 
-  it('round-trips exported project JSON and sorts labels chronologically', () => {
+  it('round-trips exported project JSON including pitch and EQ and sorts labels', () => {
     const exported = serializeProjectForExport(sampleProject);
     const raw = JSON.stringify(exported);
     const imported = parseImportedProjectJson(raw);
@@ -96,9 +161,36 @@ describe('project JSON export and import', () => {
     expect(imported.title).toBe(sampleProject.title);
     expect(imported.audio.fingerprint).toBe('abcdef123456');
     expect(imported.speed).toBe(0.85);
+    expect(imported.pitchSemitones).toBe(-1);
+    expect(imported.eq).toEqual(sampleProject.eq);
     expect(imported.loop).toEqual({ a: 46, b: 68.5, enabled: true });
     expect(imported.memo).toEqual(sampleProject.memo);
     expect(imported.labels.map((l) => l.time)).toEqual([12.0, 48.5]);
+  });
+
+  it('imports legacy v1 JSON without pitchSemitones or eq fields cleanly', () => {
+    const legacyJson = JSON.stringify({
+      schemaVersion: 1,
+      title: 'Legacy Song.mp3',
+      audio: {
+        fileName: 'Legacy Song.mp3',
+        fileSize: 1000,
+        mimeType: 'audio/mpeg',
+        format: 'MP3',
+        hasVideo: false,
+        duration: 180,
+        fingerprint: 'abc123',
+      },
+      speed: 0.75,
+      loop: { a: 10, b: 20, enabled: true },
+      memo: { key: 'A', mode: 'Mixolydian', tuning: 'E A D G B E', capo: '0', bpm: '100', notes: '' },
+      labels: [],
+      exportedAt: '2026-01-01T00:00:00.000Z',
+    });
+
+    const imported = parseImportedProjectJson(legacyJson);
+    expect(imported.pitchSemitones).toBe(0);
+    expect(imported.eq).toEqual(createDefaultEqSettings());
   });
 
   it('rejects malformed JSON and unsupported schema versions', () => {

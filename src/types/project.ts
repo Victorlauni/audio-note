@@ -1,3 +1,8 @@
+import { createDefaultEqSettings, type EqSettings } from '../audio/eqPresets';
+
+export type { EqSettings };
+export { createDefaultEqSettings };
+
 export const PROJECT_SCHEMA_VERSION = 1 as const;
 
 /** Single active A-B loop interval in seconds. */
@@ -46,6 +51,8 @@ export interface ProjectRecord {
   peaks: number[];
   lastTime: number;
   speed: number;
+  pitchSemitones: number;
+  eq: EqSettings;
   loop: LoopRegion;
   memo: SongMemo;
   labels: TimestampLabel[];
@@ -59,6 +66,8 @@ export interface ExportedProjectJson {
   title: string;
   audio: AudioMeta;
   speed: number;
+  pitchSemitones: number;
+  eq: EqSettings;
   loop: LoopRegion;
   memo: SongMemo;
   labels: TimestampLabel[];

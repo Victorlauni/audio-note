@@ -1,4 +1,6 @@
-const DEFAULT_BAR_COUNT = 1200;
+import { clamp } from '../utils/time';
+
+export const DEFAULT_BAR_COUNT = 4096;
 
 /**
  * Pure peak/RMS downsampler across one or more PCM Float32 channels.
@@ -54,6 +56,64 @@ export function downsampleChannelData(
     result[i] = Number(Math.max(0.06, Math.min(1, normalized)).toFixed(3));
   }
   return result;
+}
+
+export interface TimelineBar {
+  index: number;
+  time: number;
+  amp: number;
+}
+
+/**
+ * Computes timeline-anchored waveform buckets for the visible [viewStart, viewEnd] window.
+ * Bucket stride uses a power-of-2 determined solely by zoom and canvas width so panning
+ * horizontally never shifts bucket boundaries or causes bars to shimmer.
+ */
+export function computeTimelineBars(
+  peaks: number[],
+  duration: number,
+  viewStart: number,
+  viewEnd: number,
+  canvasWidthPx: number,
+  targetBarPitchPx = 4,
+): { bars: TimelineBar[]; barWidthPx: number } {
+  if (peaks.length === 0 || canvasWidthPx <= 0) {
+    return { bars: [], barWidthPx: 2.5 };
+  }
+
+  const safeDur = Math.max(0.1, duration);
+  const winDur = Math.max(0.05, viewEnd - viewStart);
+  const fullSongTargetBars =
+    (safeDur / winDur) * Math.max(1, canvasWidthPx / Math.max(1, targetBarPitchPx));
+
+  const stride =
+    peaks.length > fullSongTargetBars
+      ? Math.pow(2, Math.max(0, Math.floor(Math.log2(peaks.length / fullSongTargetBars))))
+      : 1;
+
+  const totalBuckets = Math.ceil(peaks.length / stride);
+  const kStart = Math.max(0, Math.floor(((viewStart / safeDur) * peaks.length) / stride) - 1);
+  const kEnd = Math.min(
+    totalBuckets - 1,
+    Math.ceil(((viewEnd / safeDur) * peaks.length) / stride) + 1,
+  );
+
+  const bars: TimelineBar[] = [];
+  for (let k = kStart; k <= kEnd; k++) {
+    const startIdx = k * stride;
+    const endIdx = Math.min(peaks.length, (k + 1) * stride);
+    let maxAmp = 0;
+    for (let i = startIdx; i < endIdx; i++) {
+      if (peaks[i] > maxAmp) maxAmp = peaks[i];
+    }
+    const time = (((k + 0.5) * stride) / peaks.length) * safeDur;
+    bars.push({ index: k, time, amp: maxAmp });
+  }
+
+  const bucketWidthPx = (((stride / peaks.length) * safeDur) / winDur) * canvasWidthPx;
+  const barWidthPx = clamp(bucketWidthPx * 0.65, 1.5, Math.max(2.5, bucketWidthPx - 1));
+
+  return { bars, barWidthPx };
 }
 
 export function generateFallbackPeaks(barCount = 480): number[] {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Sparkles } from 'lucide-react';
+import { Crosshair, Minus, Plus, SlidersHorizontal, Sparkles } from 'lucide-react';
+import { computeTimelineBars } from '../audio/waveform';
 import type { LoopRegion, TimestampLabel } from '../types/project';
 import { clamp, formatBytes, formatTime } from '../utils/time';
 
@@ -13,14 +14,25 @@ interface WaveformCanvasProps {
   sampleRate?: number;
   channels?: number;
   isDecodingWaveform: boolean;
+  eqEnabled: boolean;
+  isEqOpen: boolean;
   disabled?: boolean;
+  onToggleEq: () => void;
   onSeek: (time: number) => void;
   onUpdateLoop: (nextLoop: LoopRegion) => void;
 }
 
-const ZOOM_LEVELS = [1, 2, 4, 8] as const;
+const MAX_ZOOM = 16;
 const RULER_HEIGHT = 26;
 const MIN_LOOP_GAP = 0.25;
+
+function zoomToSlider(zoom: number): number {
+  return clamp((Math.log(clamp(zoom, 1, MAX_ZOOM)) / Math.log(MAX_ZOOM)) * 100, 0, 100);
+}
+
+function sliderToZoom(val: number): number {
+  return Math.pow(MAX_ZOOM, clamp(val, 0, 100) / 100);
+}
 
 export function WaveformCanvas({
   peaks,
@@ -32,7 +44,10 @@ export function WaveformCanvas({
   sampleRate,
   channels,
   isDecodingWaveform,
+  eqEnabled,
+  isEqOpen,
   disabled = false,
+  onToggleEq,
   onSeek,
   onUpdateLoop,
 }: WaveformCanvasProps) {
@@ -40,16 +55,56 @@ export function WaveformCanvas({
   const dragModeRef = useRef<'a' | 'b' | 'scrub' | null>(null);
 
   const [zoom, setZoom] = useState<number>(1);
-  const [pan, setPan] = useState<number>(0);
+  const [viewStart, setViewStart] = useState<number>(0);
+  const [followPlayhead, setFollowPlayhead] = useState<boolean>(true);
   const [tooltip, setTooltip] = useState<{ x: number; text: string } | null>(null);
 
   const windowRange = useMemo(() => {
     const safeDur = Math.max(duration, 0.1);
     const winDur = safeDur / zoom;
     const maxStart = Math.max(0, safeDur - winDur);
-    const start = (pan / 100) * maxStart;
-    return { start, end: start + winDur, winDur, safeDur };
-  }, [duration, zoom, pan]);
+    const start =
+      zoom <= 1.001
+        ? 0
+        : followPlayhead && duration > 0
+          ? clamp(currentTime - winDur / 2, 0, maxStart)
+          : clamp(viewStart, 0, maxStart);
+    return { start, end: start + winDur, winDur, maxStart, safeDur };
+  }, [duration, zoom, viewStart, followPlayhead, currentTime]);
+
+  const applyZoom = useCallback(
+    (nextZoomRaw: number) => {
+      const nextZoom = nextZoomRaw <= 1.02 ? 1 : clamp(nextZoomRaw, 1, MAX_ZOOM);
+      const safeDur = Math.max(duration, 0.1);
+      const nextWinDur = safeDur / nextZoom;
+      const nextMaxStart = Math.max(0, safeDur - nextWinDur);
+
+      if (nextZoom === 1) {
+        setViewStart(0);
+      } else if (followPlayhead && duration > 0) {
+        setViewStart(clamp(currentTime - nextWinDur / 2, 0, nextMaxStart));
+      } else {
+        const ratio = clamp((currentTime - windowRange.start) / windowRange.winDur, 0, 1);
+        setViewStart(clamp(currentTime - ratio * nextWinDur, 0, nextMaxStart));
+      }
+      setZoom(nextZoom);
+    },
+    [currentTime, duration, followPlayhead, windowRange.start, windowRange.winDur],
+  );
+
+  // Ctrl/Meta + Mouse Wheel zoom over waveform
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.2 : 1 / 1.2;
+      applyZoom(zoom * factor);
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [applyZoom, zoom]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -100,7 +155,7 @@ export function WaveformCanvas({
     ctx.stroke();
 
     // Adaptive ruler ticks
-    const step = winDur > 180 ? 30 : winDur > 75 ? 15 : winDur > 30 ? 5 : 2;
+    const step = winDur > 180 ? 30 : winDur > 75 ? 15 : winDur > 30 ? 5 : winDur > 12 ? 2 : 1;
     const firstTick = Math.ceil(start / step) * step;
     ctx.fillStyle = textMuted;
     ctx.font = '12px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -130,24 +185,18 @@ export function WaveformCanvas({
       ctx.restore();
     }
 
-    // Waveform Bars
+    // Timeline-Anchored Waveform Bars (zero shimmer when panning)
     const sourcePeaks = peaks.length > 0 ? peaks : [0.2];
-    const barStepPx = 4;
-    const numDrawBars = Math.floor(w / barStepPx);
+    const { bars, barWidthPx } = computeTimelineBars(sourcePeaks, safeDur, start, end, w, 4);
     const centerY = waveTop + waveH / 2;
 
-    for (let i = 0; i < numDrawBars; i++) {
-      const x = i * barStepPx + 1;
-      const t = start + (x / w) * winDur;
-      const normIdx = Math.min(
-        sourcePeaks.length - 1,
-        Math.max(0, Math.floor((t / safeDur) * sourcePeaks.length)),
-      );
-      const amp = sourcePeaks[normIdx] ?? 0.15;
-      const barH = Math.max(4, amp * waveH * 0.9);
-      const isPlayed = t <= currentTime && duration > 0;
+    for (const bar of bars) {
+      const x = timeToX(bar.time) - barWidthPx / 2;
+      if (x + barWidthPx < 0 || x > w) continue;
+      const barH = Math.max(4, bar.amp * waveH * 0.9);
+      const isPlayed = bar.time <= currentTime && duration > 0;
       ctx.fillStyle = isPlayed ? accentPrimary : '#334155';
-      ctx.fillRect(x, centerY - barH / 2, 2.5, barH);
+      ctx.fillRect(x, centerY - barH / 2, barWidthPx, barH);
     }
 
     // Timestamp Label Pins
@@ -337,29 +386,92 @@ export function WaveformCanvas({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <span className="text-xs text-[var(--text-muted)] mr-1">Zoom:</span>
-          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] overflow-hidden bg-[var(--bg-app)]">
-            {ZOOM_LEVELS.map((lvl) => {
-              const active = zoom === lvl;
-              return (
-                <button
-                  key={lvl}
-                  type="button"
-                  onClick={() => {
-                    setZoom(lvl);
-                    if (lvl === 1) setPan(0);
-                  }}
-                  className={`px-2.5 py-1 text-xs font-mono font-medium transition cursor-pointer ${
-                    active
-                      ? 'bg-[var(--accent-primary)] text-slate-950'
-                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {lvl}x
-                </button>
-              );
-            })}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* EQ & Filter Toggle */}
+          <button
+            type="button"
+            onClick={onToggleEq}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer ${
+              isEqOpen
+                ? 'bg-[var(--accent-primary)] text-slate-950 border-transparent font-semibold'
+                : 'bg-[var(--bg-app)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:border-slate-500'
+            }`}
+            title="Toggle EQ & Filter rack"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>EQ &amp; Filter</span>
+            {eqEnabled && (
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  isEqOpen ? 'bg-slate-950' : 'bg-[var(--accent-pin)]'
+                }`}
+              />
+            )}
+          </button>
+
+          {/* Follow Playhead Toggle */}
+          <button
+            type="button"
+            onClick={() => {
+              const next = !followPlayhead;
+              setFollowPlayhead(next);
+              if (next && zoom > 1 && duration > 0) {
+                setViewStart(clamp(currentTime - windowRange.winDur / 2, 0, windowRange.maxStart));
+              }
+            }}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer ${
+              followPlayhead
+                ? 'bg-[var(--bg-elevated)] text-[var(--accent-primary)] border-[var(--accent-primary)]/60'
+                : 'bg-[var(--bg-app)] text-[var(--text-muted)] border-[var(--border-subtle)] hover:text-[var(--text-primary)]'
+            }`}
+            title="Keep playhead centered when zoomed"
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+            <span>Follow</span>
+          </button>
+
+          {/* Continuous Logarithmic Zoom Slider (1.0x - 16.0x) */}
+          <div className="flex items-center gap-1.5 bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-lg px-2 py-1">
+            <span className="text-xs text-[var(--text-muted)]">Zoom</span>
+            <button
+              type="button"
+              onClick={() => applyZoom(zoom / 1.35)}
+              disabled={zoom <= 1}
+              className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
+              title="Zoom out"
+              aria-label="Zoom out"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={0.5}
+              value={zoomToSlider(zoom)}
+              onChange={(e) => applyZoom(sliderToZoom(Number(e.target.value)))}
+              className="w-20 sm:w-24 accent-[var(--accent-primary)] cursor-pointer"
+              aria-label="Waveform zoom"
+              title="Ctrl + Scroll over waveform to zoom"
+            />
+            <button
+              type="button"
+              onClick={() => applyZoom(zoom * 1.35)}
+              disabled={zoom >= MAX_ZOOM}
+              className="p-0.5 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
+              title="Zoom in"
+              aria-label="Zoom in"
+            >
+              <Plus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => applyZoom(1)}
+              className="px-1.5 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] font-mono tabular-nums text-xs text-[var(--text-primary)] hover:border-[var(--accent-primary)] cursor-pointer min-w-[44px] text-center"
+              title="Click to reset zoom to 1.0x"
+            >
+              {zoom.toFixed(1)}x
+            </button>
           </div>
         </div>
       </div>
@@ -388,17 +500,20 @@ export function WaveformCanvas({
         )}
       </div>
 
-      {/* Pan Slider when Zoomed */}
-      {zoom > 1 && (
+      {/* Continuous Seconds-Based Pan Slider when Zoomed */}
+      {zoom > 1 && windowRange.maxStart > 0 && (
         <div className="flex items-center gap-3 text-xs">
           <span className="text-[var(--text-muted)] shrink-0">Timeline Pan</span>
           <input
             type="range"
             min={0}
-            max={100}
-            step={0.5}
-            value={pan}
-            onChange={(e) => setPan(Number(e.target.value))}
+            max={windowRange.maxStart}
+            step={Math.max(0.01, windowRange.maxStart / 1000)}
+            value={windowRange.start}
+            onChange={(e) => {
+              setFollowPlayhead(false);
+              setViewStart(Number(e.target.value));
+            }}
             className="w-full accent-[var(--accent-primary)] cursor-pointer"
             aria-label="Waveform pan"
           />
