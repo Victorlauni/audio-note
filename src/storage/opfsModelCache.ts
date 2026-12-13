@@ -80,6 +80,73 @@ export interface CachedBasicPitchInfo {
   bytes: number;
 }
 
+export interface MuscriptorModelFileSpec {
+  fileName: string;
+  url: string;
+  approxBytes: number;
+  minValidBytes: number;
+}
+
+export const MUSCRIPTOR_MODEL_SPECS = {
+  small: {
+    variant: 'small' as const,
+    label: 'MuScriptor Small (103M · FP32)',
+    approxLabel: '~393 MB',
+    totalApproxBytes: 412_011_466,
+    files: {
+      cond: {
+        fileName: 'muscriptor-small-cond.onnx',
+        url: 'https://huggingface.co/unifolia/muscriptor-small-onnx/resolve/main/muscriptor-small-cond.onnx',
+        approxBytes: 6_799_538,
+        minValidBytes: 1_000_000,
+      },
+      lm: {
+        fileName: 'muscriptor-small-lm.onnx',
+        url: 'https://huggingface.co/unifolia/muscriptor-small-onnx/resolve/main/muscriptor-small-lm.onnx',
+        approxBytes: 405_211_928,
+        minValidBytes: 100_000_000,
+      },
+    },
+  },
+  medium: {
+    variant: 'medium' as const,
+    label: 'MuScriptor Medium (307M · FP16 WebGPU)',
+    approxLabel: '~588 MB',
+    totalApproxBytes: 616_274_526,
+    files: {
+      cond: {
+        fileName: 'muscriptor-medium-cond.onnx',
+        url: 'https://huggingface.co/cursedhelm/cubaser-muscriptor-medium-onnx/resolve/main/conditioner.onnx',
+        approxBytes: 1_591,
+        minValidBytes: 500,
+      },
+      condData: {
+        fileName: 'muscriptor-medium-cond.onnx.data',
+        url: 'https://huggingface.co/cursedhelm/cubaser-muscriptor-medium-onnx/resolve/main/conditioner.onnx.data',
+        approxBytes: 6_221_824,
+        minValidBytes: 1_000_000,
+      },
+      lm: {
+        fileName: 'muscriptor-medium-lm.onnx',
+        url: 'https://huggingface.co/cursedhelm/cubaser-muscriptor-medium-onnx/resolve/main/model.onnx',
+        approxBytes: 154_663,
+        minValidBytes: 50_000,
+      },
+      lmData: {
+        fileName: 'muscriptor-medium-lm.onnx.data',
+        url: 'https://huggingface.co/cursedhelm/cubaser-muscriptor-medium-onnx/resolve/main/model.onnx.data',
+        approxBytes: 609_896_448,
+        minValidBytes: 100_000_000,
+      },
+    },
+  },
+} as const;
+
+export interface CachedMuscriptorModelsInfo {
+  small: CachedBasicPitchInfo;
+  medium: CachedBasicPitchInfo;
+}
+
 export interface CachedModelInfo {
   precision: StemModelPrecision;
   cached: boolean;
@@ -228,6 +295,58 @@ export async function clearCachedBasicPitchModel(): Promise<void> {
   } catch {
     // Ignore missing entry
   }
+}
+
+async function readMuscriptorVariantCache(
+  dir: FileSystemDirectoryHandle | null,
+  specs: readonly MuscriptorModelFileSpec[],
+): Promise<CachedBasicPitchInfo> {
+  if (!dir) return { cached: false, bytes: 0 };
+  let total = 0;
+  let allCached = true;
+  for (const spec of specs) {
+    try {
+      const fh = await dir.getFileHandle(spec.fileName);
+      const file = await fh.getFile();
+      if (file.size >= spec.minValidBytes) {
+        total += file.size;
+      } else {
+        allCached = false;
+      }
+    } catch {
+      allCached = false;
+    }
+  }
+  return { cached: allCached, bytes: total };
+}
+
+export async function getCachedMuscriptorModelsInfo(): Promise<CachedMuscriptorModelsInfo> {
+  const dir = await getModelsDir(false);
+  const [small, medium] = await Promise.all([
+    readMuscriptorVariantCache(dir, Object.values(MUSCRIPTOR_MODEL_SPECS.small.files)),
+    readMuscriptorVariantCache(dir, Object.values(MUSCRIPTOR_MODEL_SPECS.medium.files)),
+  ]);
+  return { small, medium };
+}
+
+export async function clearCachedMuscriptorModels(
+  variant?: 'small' | 'medium',
+): Promise<void> {
+  const dir = await getModelsDir(false);
+  if (!dir) return;
+  const targets = [
+    ...(variant === 'medium' ? [] : Object.values(MUSCRIPTOR_MODEL_SPECS.small.files)),
+    ...(variant === 'small' ? [] : Object.values(MUSCRIPTOR_MODEL_SPECS.medium.files)),
+  ];
+  await Promise.all(
+    targets.map(async (spec) => {
+      try {
+        await dir.removeEntry(spec.fileName);
+      } catch {
+        // Ignore missing entry
+      }
+    }),
+  );
 }
 
 async function ensureOpfsBinary(params: {
@@ -386,4 +505,77 @@ export async function ensureBasicPitchInOpfs(options?: {
     signal: options?.signal,
     onProgress: options?.onProgress,
   });
+}
+
+async function ensureMuscriptorFileSequence(
+  specs: readonly { spec: MuscriptorModelFileSpec; label: string }[],
+  totalApproxBytes: number,
+  options?: {
+    signal?: AbortSignal;
+    onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+  },
+): Promise<ArrayBuffer[]> {
+  let completedBytes = 0;
+  const buffers: ArrayBuffer[] = [];
+
+  for (const item of specs) {
+    const baseOffset = completedBytes;
+    const buf = await ensureOpfsBinary({
+      fileName: item.spec.fileName,
+      url: item.spec.url,
+      label: item.label,
+      approxBytes: item.spec.approxBytes,
+      minValidBytes: item.spec.minValidBytes,
+      signal: options?.signal,
+      onProgress: (downloadedBytes, _fileTotal) => {
+        const agg = Math.min(totalApproxBytes, baseOffset + downloadedBytes);
+        options?.onProgress?.(agg, totalApproxBytes);
+      },
+    });
+    completedBytes += buf.byteLength || item.spec.approxBytes;
+    buffers.push(buf);
+  }
+
+  options?.onProgress?.(totalApproxBytes, totalApproxBytes);
+  return buffers;
+}
+
+export async function ensureMuscriptorSmallInOpfs(options?: {
+  signal?: AbortSignal;
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+}): Promise<{ condBuffer: ArrayBuffer; lmBuffer: ArrayBuffer }> {
+  const { files, totalApproxBytes } = MUSCRIPTOR_MODEL_SPECS.small;
+  const [condBuffer, lmBuffer] = await ensureMuscriptorFileSequence(
+    [
+      { spec: files.cond, label: 'MuScriptor Small conditioner' },
+      { spec: files.lm, label: 'MuScriptor Small transformer' },
+    ],
+    totalApproxBytes,
+    options,
+  );
+  return { condBuffer, lmBuffer };
+}
+
+export async function ensureMuscriptorMediumInOpfs(options?: {
+  signal?: AbortSignal;
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+}): Promise<{
+  condBuffer: ArrayBuffer;
+  condDataBuffer: ArrayBuffer;
+  lmBuffer: ArrayBuffer;
+  lmDataBuffer: ArrayBuffer;
+}> {
+  const { files, totalApproxBytes } = MUSCRIPTOR_MODEL_SPECS.medium;
+  const [condBuffer, condDataBuffer, lmBuffer, lmDataBuffer] =
+    await ensureMuscriptorFileSequence(
+      [
+        { spec: files.cond, label: 'MuScriptor Medium conditioner graph' },
+        { spec: files.condData, label: 'MuScriptor Medium conditioner weights' },
+        { spec: files.lm, label: 'MuScriptor Medium decoder graph' },
+        { spec: files.lmData, label: 'MuScriptor Medium decoder weights' },
+      ],
+      totalApproxBytes,
+      options,
+    );
+  return { condBuffer, condDataBuffer, lmBuffer, lmDataBuffer };
 }

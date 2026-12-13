@@ -10,6 +10,24 @@ import {
   NUM_NOTE_BINS,
   solveGuitarFretboard,
 } from '../audio/midiTabTools';
+import {
+  buildForbiddenTokenSet,
+  computeMuscriptorLogMel,
+  downsampleStereoTo16kMono,
+  DRUM_OFFSET,
+  encodeTiePrologueTokens,
+  MUSCRIPTOR_CHUNK_SAMPLES,
+  MUSCRIPTOR_MEL_BINS,
+  MUSCRIPTOR_MEL_FRAMES,
+  MuscriptorOpenNoteTracker,
+  PITCH_OFFSET,
+  PROGRAM_OFFSET,
+  programToInstrumentName,
+  SHIFT_OFFSET,
+  TOKEN_EOS,
+  TOKEN_TIE,
+  VELOCITY_OFFSET,
+} from '../audio/muscriptorTools';
 import { stemRangeCovers } from '../audio/stemMixer';
 import { GUITAR_TUNINGS, type MidiNoteEvent } from '../types/midiTab';
 
@@ -206,5 +224,133 @@ describe('dual-track lead + rhythm MIDI integration', () => {
     expect(pos).toBe(bytes.length);
     expect(chunkNames[1]).toContain('Lead Guitar');
     expect(chunkNames[2]).toContain('Rhythm Guitar');
+  });
+});
+
+describe('MuScriptor tokenizer, chunk tracker, and log-mel DSP', () => {
+  it('sustains and closes guitar notes cleanly across 5s tie-prologue boundaries', () => {
+    const tracker = new MuscriptorOpenNoteTracker();
+
+    // Chunk 0 [0..5s): open distorted guitar (program 29) note 64 at t=4.20s, close acoustic note (program 24) 55 inside chunk
+    tracker.beginChunk(0, 5);
+    for (const tok of [
+      TOKEN_TIE,
+      SHIFT_OFFSET + 100, // t = 1.00s
+      PROGRAM_OFFSET + 24,
+      VELOCITY_OFFSET + 1,
+      PITCH_OFFSET + 55,
+      SHIFT_OFFSET + 150, // t = 1.50s
+      VELOCITY_OFFSET + 0,
+      PITCH_OFFSET + 55,
+      SHIFT_OFFSET + 420, // t = 4.20s
+      PROGRAM_OFFSET + 29,
+      VELOCITY_OFFSET + 1,
+      PITCH_OFFSET + 64,
+    ]) {
+      tracker.feedToken(tok);
+    }
+
+    const open = tracker.openKeys();
+    expect(open).toEqual([[29, 64]]);
+
+    // Chunk 1 [5..10s): sustain (29, 64) across boundary and close at t = 5.40s
+    tracker.beginChunk(5, null);
+    const tie = encodeTiePrologueTokens(open);
+    expect(tie).toEqual([PROGRAM_OFFSET + 29, PITCH_OFFSET + 64, TOKEN_TIE]);
+    for (const tok of tie) tracker.feedToken(tok);
+
+    tracker.feedToken(SHIFT_OFFSET + 40); // t = 5.40s
+    tracker.feedToken(PROGRAM_OFFSET + 29);
+    tracker.feedToken(VELOCITY_OFFSET + 0);
+    tracker.feedToken(PITCH_OFFSET + 64);
+
+    const notes = tracker.finish();
+    expect(notes).toHaveLength(2);
+    expect(notes[0]).toMatchObject({
+      midi: 55,
+      start: 1,
+      duration: 0.5,
+      instrument: 'acoustic_guitar',
+    });
+    expect(notes[1]).toMatchObject({
+      midi: 64,
+      start: 4.2,
+      duration: 1.2,
+      instrument: 'distorted_electric_guitar',
+    });
+  });
+
+  it('closes open notes on malformed chunk without tie token and maps guitar GM programs', () => {
+    expect(programToInstrumentName(24)).toBe('acoustic_guitar');
+    expect(programToInstrumentName(26)).toBe('clean_electric_guitar');
+    expect(programToInstrumentName(29)).toBe('distorted_electric_guitar');
+
+    const tracker = new MuscriptorOpenNoteTracker();
+    tracker.beginChunk(0, 5);
+    tracker.feedToken(TOKEN_TIE);
+    tracker.feedToken(SHIFT_OFFSET + 200);
+    tracker.feedToken(PROGRAM_OFFSET + 26);
+    tracker.feedToken(VELOCITY_OFFSET + 1);
+    tracker.feedToken(PITCH_OFFSET + 67);
+
+    // Chunk 1 starts with shift before tie -> closes at 5.0s and drops malformed trailing body
+    tracker.beginChunk(5, 10);
+    tracker.feedToken(SHIFT_OFFSET + 50);
+    tracker.feedToken(VELOCITY_OFFSET + 1);
+    tracker.feedToken(PITCH_OFFSET + 72);
+
+    const notes = tracker.finish();
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toMatchObject({
+      midi: 67,
+      start: 2,
+      duration: 3,
+      instrument: 'clean_electric_guitar',
+    });
+  });
+
+  it('masks non-target instruments when conditioned and leaves unconditional empty', () => {
+    expect(buildForbiddenTokenSet([]).size).toBe(0);
+
+    const guitarMask = buildForbiddenTokenSet([
+      'acoustic_guitar',
+      'clean_electric_guitar',
+      'distorted_electric_guitar',
+    ]);
+    expect(guitarMask.has(PROGRAM_OFFSET + 24)).toBe(false);
+    expect(guitarMask.has(PROGRAM_OFFSET + 26)).toBe(false);
+    expect(guitarMask.has(PROGRAM_OFFSET + 29)).toBe(false);
+    expect(guitarMask.has(PROGRAM_OFFSET + 0)).toBe(true); // piano forbidden
+    expect(guitarMask.has(DRUM_OFFSET + 36)).toBe(true); // drums forbidden
+    expect(guitarMask.has(TOKEN_EOS)).toBe(false);
+    expect(guitarMask.has(TOKEN_TIE)).toBe(false);
+    expect(guitarMask.has(PITCH_OFFSET + 60)).toBe(false);
+  });
+
+  it('computes 501x512 log-mel spectrogram and downsamples stereo audio to 16 kHz mono', () => {
+    const srcL = new Float32Array(44100);
+    const srcR = new Float32Array(44100);
+    for (let i = 0; i < 44100; i++) {
+      const v = Math.sin((2 * Math.PI * 440 * i) / 44100) * 0.5;
+      srcL[i] = v;
+      srcR[i] = v;
+    }
+
+    const mono16k = downsampleStereoTo16kMono(srcL, srcR, 44100);
+    expect(mono16k.length).toBe(16000);
+
+    const chunk = new Float32Array(MUSCRIPTOR_CHUNK_SAMPLES);
+    chunk.set(mono16k, 0);
+    const mel = computeMuscriptorLogMel(chunk);
+    expect(mel.length).toBe(MUSCRIPTOR_MEL_FRAMES * MUSCRIPTOR_MEL_BINS);
+
+    const floor = Math.log(1e-6) - 1e-4;
+    let peak = -Infinity;
+    for (let i = 0; i < mel.length; i++) {
+      expect(Number.isFinite(mel[i])).toBe(true);
+      expect(mel[i]).toBeGreaterThanOrEqual(floor);
+      if (mel[i] > peak) peak = mel[i];
+    }
+    expect(peak).toBeGreaterThan(2);
   });
 });

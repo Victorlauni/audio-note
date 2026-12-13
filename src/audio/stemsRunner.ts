@@ -9,6 +9,7 @@ import type { StemsWorkerRequest, StemsWorkerResponse } from './stemsWorker';
 
 export interface WebGpuSupportInfo {
   supported: boolean;
+  hasShaderF16?: boolean;
   reason?: string;
 }
 
@@ -16,24 +17,30 @@ export async function detectWebGpuSupport(): Promise<WebGpuSupportInfo> {
   if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
     return {
       supported: false,
+      hasShaderF16: false,
       reason: 'WebGPU is not exposed in this browser; CPU WASM will be used.',
     };
   }
   try {
     const gpu = (navigator as unknown as {
-      gpu?: { requestAdapter: () => Promise<unknown | null> };
+      gpu?: {
+        requestAdapter: () => Promise<{ features?: Set<string> } | null>;
+      };
     }).gpu;
     const adapter = await gpu?.requestAdapter();
     if (!adapter) {
       return {
         supported: false,
+        hasShaderF16: false,
         reason: 'No WebGPU adapter available; falling back to CPU WASM.',
       };
     }
-    return { supported: true };
+    const hasShaderF16 = Boolean(adapter.features?.has('shader-f16'));
+    return { supported: true, hasShaderF16 };
   } catch {
     return {
       supported: false,
+      hasShaderF16: false,
       reason: 'WebGPU adapter check failed; falling back to CPU WASM.',
     };
   }

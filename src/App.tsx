@@ -56,15 +56,18 @@ import {
   clearCachedAnalysisModels,
   clearCachedBasicPitchModel,
   clearCachedModels,
+  clearCachedMuscriptorModels,
   getAllCachedModelsInfo,
   getCachedAnalysisModelsInfo,
   getCachedBasicPitchInfo,
+  getCachedMuscriptorModelsInfo,
   getPreferredModelPrecision,
   setPreferredModelPrecision,
   type AnalysisModelKey,
   type CachedAnalysisModelInfo,
   type CachedBasicPitchInfo,
   type CachedModelInfo,
+  type CachedMuscriptorModelsInfo,
 } from './storage/opfsModelCache';
 import {
   computeAgreementPct,
@@ -83,6 +86,8 @@ import type {
   MidiTabProgress,
   MidiTabScope,
   MidiTabSource,
+  MidiTranscriptionEngine,
+  MuscriptorInstrumentPreset,
   StoredProjectMidiTab,
 } from './types/midiTab';
 import {
@@ -267,6 +272,9 @@ export default function App() {
     return choice;
   }, [guitarSubStems, midiSourceChoice, projectStems, stemMixer.guitarSplit?.enabled]);
   const [midiRangePreset, setMidiRangePreset] = useState<MidiPitchRangePreset>('guitar');
+  const [midiEngine, setMidiEngine] = useState<MidiTranscriptionEngine>('basic-pitch');
+  const [muscriptorPreset, setMuscriptorPreset] =
+    useState<MuscriptorInstrumentPreset>('all-guitars');
   const [isMidiAudioReady, setIsMidiAudioReady] = useState(false);
   const [midiProgress, setMidiProgress] = useState<MidiTabProgress | null>(null);
   const [midiError, setMidiError] = useState<string | null>(null);
@@ -275,6 +283,11 @@ export default function App() {
     cached: false,
     bytes: 0,
   });
+  const [cachedMuscriptorModels, setCachedMuscriptorModels] =
+    useState<CachedMuscriptorModelsInfo>({
+      small: { cached: false, bytes: 0 },
+      medium: { cached: false, bytes: 0 },
+    });
 
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [modal, setModal] = useState<ActiveModalType>(null);
@@ -305,14 +318,17 @@ export default function App() {
 
   const refreshCachedModels = useCallback(async () => {
     try {
-      const [stemInfo, analysisInfo, basicPitchInfo] = await Promise.all([
-        getAllCachedModelsInfo(),
-        getCachedAnalysisModelsInfo(),
-        getCachedBasicPitchInfo(),
-      ]);
+      const [stemInfo, analysisInfo, basicPitchInfo, muscriptorInfo] =
+        await Promise.all([
+          getAllCachedModelsInfo(),
+          getCachedAnalysisModelsInfo(),
+          getCachedBasicPitchInfo(),
+          getCachedMuscriptorModelsInfo(),
+        ]);
       setCachedModels(stemInfo);
       setCachedAnalysisModels(analysisInfo);
       setCachedBasicPitch(basicPitchInfo);
+      setCachedMuscriptorModels(muscriptorInfo);
     } catch {
       // Ignore OPFS inspection errors
     }
@@ -451,6 +467,10 @@ export default function App() {
           setProjectMidiTab(savedMidiTab);
           setMidiSourceChoice(savedMidiTab.source);
           setMidiRangePreset(savedMidiTab.rangePreset);
+          if (savedMidiTab.engine) setMidiEngine(savedMidiTab.engine);
+          if (savedMidiTab.instrumentPreset) {
+            setMuscriptorPreset(savedMidiTab.instrumentPreset);
+          }
         }
         setIsMidiAudioReady(Boolean(engine.getOriginalPcm()?.left.length));
         if (savedStems && activeProjectRef.current?.id === proj.id) {
@@ -1454,6 +1474,8 @@ export default function App() {
         }
         const result = await runner.transcribeAudio({
           projectId: project.id,
+          engine: midiEngine,
+          instrumentPreset: muscriptorPreset,
           scope,
           source: midiSource,
           rangePreset: midiRangePreset,
@@ -1492,8 +1514,10 @@ export default function App() {
     [
       guitarSubStems,
       isMidiAudioReady,
+      midiEngine,
       midiRangePreset,
       midiSource,
+      muscriptorPreset,
       projectStems,
       refreshCachedModels,
       showToast,
@@ -1530,6 +1554,16 @@ export default function App() {
     await clearCachedBasicPitchModel();
     await refreshCachedModels();
   }, [refreshCachedModels]);
+
+  const handleClearMuscriptorModel = useCallback(
+    async (variant: 'small' | 'medium') => {
+      midiTabRunnerRef.current?.dispose();
+      await clearCachedMuscriptorModels(variant);
+      await refreshCachedModels();
+      showToast(`Cleared MuScriptor ${variant === 'medium' ? 'Medium' : 'Small'} cache`);
+    },
+    [refreshCachedModels, showToast],
+  );
 
   const displayedPeaks = useMemo(() => {
     if (!activeProject) return [];
@@ -1913,6 +1947,10 @@ export default function App() {
     () => void handleClearBasicPitchModel(),
     [handleClearBasicPitchModel],
   );
+  const handleClearMuscriptorClick = useCallback(
+    (variant: 'small' | 'medium') => void handleClearMuscriptorModel(variant),
+    [handleClearMuscriptorModel],
+  );
   const handleCancelMidi = useCallback(() => midiTabRunnerRef.current?.cancel(), []);
   const handleToggleBeatGrid = useCallback(() => setShowBeatGrid((v) => !v), []);
   const handleToggleChordLane = useCallback(() => setShowChordLane((v) => !v), []);
@@ -2265,12 +2303,15 @@ export default function App() {
                 <MidiTabPanel
                   key={activeProject.id}
                   midiTab={projectMidiTab}
+                  engine={midiEngine}
+                  instrumentPreset={muscriptorPreset}
                   source={midiSource}
                   rangePreset={midiRangePreset}
                   stems={projectStems}
                   guitarSplitSources={guitarSplitSources}
                   isAudioReady={isMidiAudioReady}
                   cachedModel={cachedBasicPitch}
+                  cachedMuscriptorModels={cachedMuscriptorModels}
                   webGpuSupport={webGpuSupport}
                   progress={midiProgress}
                   errorMessage={midiError}
@@ -2281,6 +2322,8 @@ export default function App() {
                   beats={projectAnalysis?.beats}
                   bpm={projectAnalysis?.bpm ?? (Number(activeProject.memo.bpm) || 120)}
                   trackTitle={activeProject.title}
+                  onChangeEngine={setMidiEngine}
+                  onChangeInstrumentPreset={setMuscriptorPreset}
                   onChangeSource={setMidiSourceChoice}
                   onChangeRangePreset={setMidiRangePreset}
                   onTranscribe={handleTranscribeMidiClick}
@@ -2291,6 +2334,7 @@ export default function App() {
                   onSeek={handleSeek}
                   onClearMidiTab={handleClearMidiTabClick}
                   onClearModel={handleClearBasicPitchClick}
+                  onClearMuscriptorModel={handleClearMuscriptorClick}
                 />
               )}
 

@@ -23,11 +23,14 @@ import {
   quantizeNoteStart,
   solveGuitarFretboard,
 } from '../audio/midiTabTools';
+import { formatMuscriptorInstrumentName } from '../audio/muscriptorTools';
 import { stemRangeCovers } from '../audio/stemMixer';
 import type { WebGpuSupportInfo } from '../audio/stemsRunner';
 import {
   BASIC_PITCH_MODEL_SPEC,
+  MUSCRIPTOR_MODEL_SPECS,
   type CachedBasicPitchInfo,
+  type CachedMuscriptorModelsInfo,
 } from '../storage/opfsModelCache';
 import type { BeatEvent } from '../types/analysis';
 import type {
@@ -41,11 +44,15 @@ import type {
   MidiTabScope,
   MidiTabSource,
   MidiTrackFilter,
+  MidiTranscriptionEngine,
+  MuscriptorInstrumentPreset,
   StoredProjectMidiTab,
 } from '../types/midiTab';
 import {
   GUITAR_TUNINGS,
   MIDI_PITCH_RANGES,
+  MUSCRIPTOR_GUITAR_INSTRUMENTS,
+  MUSCRIPTOR_INSTRUMENT_PRESETS,
   midiToNoteName,
 } from '../types/midiTab';
 import type { LoopRegion } from '../types/project';
@@ -61,12 +68,15 @@ interface MidiTabSourceSplitInfo {
 
 interface MidiTabPanelProps {
   midiTab: StoredProjectMidiTab | null;
+  engine: MidiTranscriptionEngine;
+  instrumentPreset: MuscriptorInstrumentPreset;
   source: MidiTabSource;
   rangePreset: MidiPitchRangePreset;
   stems: Pick<StoredProjectStems, 'scope' | 'rangeStart' | 'rangeEnd'> | null;
   guitarSplitSources?: MidiTabSourceSplitInfo | null;
   isAudioReady: boolean;
   cachedModel: CachedBasicPitchInfo;
+  cachedMuscriptorModels: CachedMuscriptorModelsInfo;
   webGpuSupport: WebGpuSupportInfo;
   progress: MidiTabProgress | null;
   errorMessage: string | null;
@@ -77,6 +87,8 @@ interface MidiTabPanelProps {
   beats?: BeatEvent[];
   bpm: number;
   trackTitle: string;
+  onChangeEngine: (engine: MidiTranscriptionEngine) => void;
+  onChangeInstrumentPreset: (preset: MuscriptorInstrumentPreset) => void;
   onChangeSource: (src: MidiTabSource) => void;
   onChangeRangePreset: (preset: MidiPitchRangePreset) => void;
   onTranscribe: (scope: MidiTabScope) => void;
@@ -87,9 +99,16 @@ interface MidiTabPanelProps {
   onSeek: (timeSec: number) => void;
   onClearMidiTab: () => void;
   onClearModel: () => void;
+  onClearMuscriptorModel: (variant: 'small' | 'medium') => void;
 }
 
 type StudioViewMode = 'both' | 'tab' | 'roll';
+
+function formatEngineShort(engine?: MidiTranscriptionEngine): string {
+  if (engine === 'muscriptor-medium') return 'MuScriptor Medium';
+  if (engine === 'muscriptor-small') return 'MuScriptor Small';
+  return 'Basic Pitch';
+}
 
 function playAuditionTone(midi: number): void {
   try {
@@ -117,12 +136,15 @@ function playAuditionTone(midi: number): void {
 
 export const MidiTabPanel = memo(function MidiTabPanel({
   midiTab,
+  engine,
+  instrumentPreset,
   source,
   rangePreset,
   stems,
   guitarSplitSources,
   isAudioReady,
   cachedModel,
+  cachedMuscriptorModels,
   webGpuSupport,
   progress,
   errorMessage,
@@ -133,6 +155,8 @@ export const MidiTabPanel = memo(function MidiTabPanel({
   beats,
   bpm,
   trackTitle,
+  onChangeEngine,
+  onChangeInstrumentPreset,
   onChangeSource,
   onChangeRangePreset,
   onTranscribe,
@@ -143,6 +167,7 @@ export const MidiTabPanel = memo(function MidiTabPanel({
   onSeek,
   onClearMidiTab,
   onClearModel,
+  onClearMuscriptorModel,
 }: MidiTabPanelProps) {
   const [viewMode, setViewMode] = useState<StudioViewMode>('both');
   const [confThreshold, setConfThreshold] = useState<number>(0.42);
@@ -150,15 +175,41 @@ export const MidiTabPanel = memo(function MidiTabPanel({
   const [quantizeMode, setQuantizeMode] = useState<MidiQuantizeMode>('1/16');
   const [tuningId, setTuningId] = useState<GuitarTuningId>('standard');
   const [trackFilter, setTrackFilter] = useState<MidiTrackFilter>('both');
+  const [instrumentFilter, setInstrumentFilter] = useState<string>('all');
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [showAscii, setShowAscii] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ left: 0, width: 1200 });
 
+  const detectedInstruments = useMemo(() => {
+    if (!midiTab) return [] as string[];
+    const set = new Set<string>();
+    for (const n of midiTab.notes) {
+      if (n.instrument) set.add(n.instrument);
+    }
+    return [...set].sort((a, b) => {
+      const ag = MUSCRIPTOR_GUITAR_INSTRUMENTS.has(a) ? 0 : 1;
+      const bg = MUSCRIPTOR_GUITAR_INSTRUMENTS.has(b) ? 0 : 1;
+      return ag - bg || a.localeCompare(b);
+    });
+  }, [midiTab]);
+
+  const hasGuitarInstruments = useMemo(
+    () => detectedInstruments.some((inst) => MUSCRIPTOR_GUITAR_INSTRUMENTS.has(inst)),
+    [detectedInstruments],
+  );
+  const hasNonGuitarInstruments = useMemo(
+    () => detectedInstruments.some((inst) => !MUSCRIPTOR_GUITAR_INSTRUMENTS.has(inst)),
+    [detectedInstruments],
+  );
+
   useEffect(() => {
     setTrackFilter('both');
-  }, [midiTab?.createdAt]);
+    setInstrumentFilter(
+      hasGuitarInstruments && hasNonGuitarInstruments ? 'guitars' : 'all',
+    );
+  }, [midiTab?.createdAt, hasGuitarInstruments, hasNonGuitarInstruments]);
 
   const hasValidLoop = loop.a !== null && loop.b !== null && loop.b - loop.a >= 0.25;
   const loopDur = hasValidLoop && loop.a !== null && loop.b !== null ? loop.b - loop.a : 0;
@@ -195,20 +246,32 @@ export const MidiTabPanel = memo(function MidiTabPanel({
       .sort((a, b) => a.start - b.start || a.midi - b.midi);
   }, [beats, bpm, confThreshold, midiTab, minDurationMs, quantizeMode]);
 
+  const instrumentFilteredNotes = useMemo(() => {
+    if (detectedInstruments.length === 0 || instrumentFilter === 'all') {
+      return quantizedBaseNotes;
+    }
+    if (instrumentFilter === 'guitars') {
+      return quantizedBaseNotes.filter(
+        (n) => !n.instrument || MUSCRIPTOR_GUITAR_INSTRUMENTS.has(n.instrument),
+      );
+    }
+    return quantizedBaseNotes.filter((n) => n.instrument === instrumentFilter);
+  }, [detectedInstruments.length, instrumentFilter, quantizedBaseNotes]);
+
   const { leadCount, rhythmCount } = useMemo(() => {
     let lead = 0;
     let rhythm = 0;
-    for (const n of quantizedBaseNotes) {
+    for (const n of instrumentFilteredNotes) {
       if (n.track === 'lead') lead++;
       else if (n.track === 'rhythm') rhythm++;
     }
     return { leadCount: lead, rhythmCount: rhythm };
-  }, [quantizedBaseNotes]);
+  }, [instrumentFilteredNotes]);
 
   const visibleNotes = useMemo(() => {
-    if (!hasDualTracks || trackFilter === 'both') return quantizedBaseNotes;
-    return quantizedBaseNotes.filter((n) => n.track === trackFilter);
-  }, [hasDualTracks, quantizedBaseNotes, trackFilter]);
+    if (!hasDualTracks || trackFilter === 'both') return instrumentFilteredNotes;
+    return instrumentFilteredNotes.filter((n) => n.track === trackFilter);
+  }, [hasDualTracks, instrumentFilteredNotes, trackFilter]);
 
   const fretMap = useMemo(() => {
     if (!hasDualTracks) {
@@ -429,7 +492,7 @@ export const MidiTabPanel = memo(function MidiTabPanel({
               Transcribing Audio to MIDI &amp; Guitar Tab
             </span>
             <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--bg-card)] border border-[var(--border-subtle)] text-emerald-300">
-              Basic Pitch ·{' '}
+              {formatEngineShort(engine)} ·{' '}
               {source === 'guitar-dual'
                 ? 'DUAL LEAD + RHYTHM'
                 : source === 'guitar-sub-a'
@@ -472,13 +535,37 @@ export const MidiTabPanel = memo(function MidiTabPanel({
 
   // --- STATE 1: SETUP ---
   if (!midiTab || isReconfiguring) {
+    const activeEngineCache =
+      engine === 'muscriptor-small'
+        ? cachedMuscriptorModels.small
+        : engine === 'muscriptor-medium'
+          ? cachedMuscriptorModels.medium
+          : cachedModel;
+    const activeEngineLabel =
+      engine === 'muscriptor-small'
+        ? MUSCRIPTOR_MODEL_SPECS.small.label
+        : engine === 'muscriptor-medium'
+          ? MUSCRIPTOR_MODEL_SPECS.medium.label
+          : BASIC_PITCH_MODEL_SPEC.label;
+    const activeDownloadText =
+      engine === 'muscriptor-small'
+        ? `Downloads ${MUSCRIPTOR_MODEL_SPECS.small.approxLabel} · CC BY-NC 4.0`
+        : engine === 'muscriptor-medium'
+          ? `Downloads ${MUSCRIPTOR_MODEL_SPECS.medium.approxLabel} · CC BY-NC 4.0`
+          : `Downloads ${BASIC_PITCH_MODEL_SPEC.approxLabel} · Apache-2.0`;
+    const handleClearActiveModel = () => {
+      if (engine === 'muscriptor-small') onClearMuscriptorModel('small');
+      else if (engine === 'muscriptor-medium') onClearMuscriptorModel('medium');
+      else onClearModel();
+    };
+
     return (
       <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl p-4 space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Music className="w-4 h-4 text-emerald-400" />
             <span className="text-sm font-semibold text-[var(--text-primary)]">
-              Audio → MIDI &amp; Guitar Tab · {BASIC_PITCH_MODEL_SPEC.label}
+              Audio → MIDI &amp; Guitar Tab · {activeEngineLabel}
             </span>
             <span
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
@@ -488,29 +575,35 @@ export const MidiTabPanel = memo(function MidiTabPanel({
               }`}
             >
               <Cpu className="w-3 h-3" />
-              <span>{webGpuSupport.supported ? 'WebGPU Ready' : 'CPU WASM'}</span>
+              <span>
+                {webGpuSupport.supported
+                  ? webGpuSupport.hasShaderF16
+                    ? 'WebGPU + FP16'
+                    : 'WebGPU Ready'
+                  : 'CPU WASM'}
+              </span>
             </span>
             <span
               className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
-                cachedModel.cached
+                activeEngineCache.cached
                   ? 'bg-sky-500/10 border-sky-500/35 text-sky-300'
                   : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-muted)]'
               }`}
             >
               <HardDrive className="w-3 h-3" />
               <span>
-                {cachedModel.cached
-                  ? `Cached (${formatBytes(cachedModel.bytes)})`
-                  : `Downloads ${BASIC_PITCH_MODEL_SPEC.approxLabel} · Apache-2.0`}
+                {activeEngineCache.cached
+                  ? `Cached (${formatBytes(activeEngineCache.bytes)})`
+                  : activeDownloadText}
               </span>
             </span>
           </div>
 
           <div className="flex items-center gap-2">
-            {cachedModel.cached && (
+            {activeEngineCache.cached && (
               <button
                 type="button"
-                onClick={onClearModel}
+                onClick={handleClearActiveModel}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-[var(--text-muted)] hover:text-rose-300 bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-rose-500/40 transition cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -527,6 +620,89 @@ export const MidiTabPanel = memo(function MidiTabPanel({
               </button>
             )}
           </div>
+        </div>
+
+        {/* AI Engine & Instrument Conditioning Strip */}
+        <div className="flex flex-col gap-2.5 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg px-3 py-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs text-[var(--text-muted)]">Engine:</span>
+              <div className="inline-flex flex-wrap rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)] p-0.5 gap-0.5">
+                {(
+                  [
+                    [
+                      'basic-pitch',
+                      'Basic Pitch (Fast · Bends)',
+                      false,
+                      cachedModel.cached,
+                    ],
+                    [
+                      'muscriptor-small',
+                      'MuScriptor Small (HQ)',
+                      false,
+                      cachedMuscriptorModels.small.cached,
+                    ],
+                    [
+                      'muscriptor-medium',
+                      'MuScriptor Medium (Best FP16)',
+                      !webGpuSupport.hasShaderF16,
+                      cachedMuscriptorModels.medium.cached,
+                    ],
+                  ] as const
+                ).map(([engKey, label, unsupported, isCached]) => (
+                  <button
+                    key={engKey}
+                    type="button"
+                    disabled={unsupported}
+                    onClick={() => onChangeEngine(engKey)}
+                    title={
+                      unsupported
+                        ? 'Requires a browser/GPU supporting WebGPU shader-f16'
+                        : label
+                    }
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      engine === engKey
+                        ? engKey === 'basic-pitch'
+                          ? 'bg-emerald-400 text-slate-950 font-semibold'
+                          : 'bg-[var(--accent-loop)] text-slate-950 font-semibold'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {label}
+                    {isCached ? ' ✓' : ''}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <span className="text-[11px] text-[var(--text-muted)]">
+              {engine === 'basic-pitch'
+                ? 'Detects pitch bends smoothly; works best on isolated guitar.'
+                : 'Instrument-aware Transformer (no bends); excels even on dense Full Mixes.'}
+            </span>
+          </div>
+
+          {engine !== 'basic-pitch' && (
+            <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-[var(--border-subtle)]/70">
+              <span className="text-xs text-[var(--text-muted)]">Instrument:</span>
+              <div className="inline-flex flex-wrap rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)] p-0.5 gap-0.5">
+                {MUSCRIPTOR_INSTRUMENT_PRESETS.map((spec) => (
+                  <button
+                    key={spec.id}
+                    type="button"
+                    onClick={() => onChangeInstrumentPreset(spec.id)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                      instrumentPreset === spec.id
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {spec.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Source & Pitch Range Selectors */}
@@ -803,7 +979,7 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             >
               {(
                 [
-                  ['both', `Both (${quantizedBaseNotes.length})`],
+                  ['both', `Both (${instrumentFilteredNotes.length})`],
                   ['lead', `Lead (${leadCount})`],
                   ['rhythm', `Rhythm (${rhythmCount})`],
                 ] as const
@@ -825,6 +1001,53 @@ export const MidiTabPanel = memo(function MidiTabPanel({
                   {label}
                 </button>
               ))}
+            </div>
+          )}
+
+          {detectedInstruments.length > 0 && (
+            <div
+              className="inline-flex flex-wrap rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] p-0.5 gap-0.5"
+              title="Filter detected MuScriptor instrument tracks"
+            >
+              {hasGuitarInstruments && hasNonGuitarInstruments && (
+                <button
+                  type="button"
+                  onClick={() => setInstrumentFilter('guitars')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                    instrumentFilter === 'guitars'
+                      ? 'bg-amber-400 text-slate-950 font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  Guitars ★
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setInstrumentFilter('all')}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                  instrumentFilter === 'all'
+                    ? 'bg-emerald-400 text-slate-950 font-semibold'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                All ({quantizedBaseNotes.length})
+              </button>
+              {detectedInstruments.length > 1 &&
+                detectedInstruments.map((inst) => (
+                  <button
+                    key={inst}
+                    type="button"
+                    onClick={() => setInstrumentFilter(inst)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                      instrumentFilter === inst
+                        ? 'bg-sky-400 text-slate-950 font-semibold'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {formatMuscriptorInstrumentName(inst)}
+                  </button>
+                ))}
             </div>
           )}
         </div>
@@ -894,6 +1117,7 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             </span>
             <span className="font-mono">
               {visibleNotes.length} / {midiTab.notes.length} notes ·{' '}
+              {formatEngineShort(midiTab.engine)} ·{' '}
               {midiTab.source === 'guitar-dual'
                 ? 'DUAL LEAD + RHYTHM'
                 : midiTab.source === 'guitar-sub-a'
@@ -1109,6 +1333,11 @@ export const MidiTabPanel = memo(function MidiTabPanel({
               <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-mono font-semibold">
                 {midiToNoteName(selectedNote.midi)} (MIDI {selectedNote.midi})
               </span>
+              {selectedNote.instrument && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-400/35 text-amber-200 font-mono text-[11px]">
+                  {formatMuscriptorInstrumentName(selectedNote.instrument)}
+                </span>
+              )}
               {selectedNote.track && (
                 <span
                   className={`px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${

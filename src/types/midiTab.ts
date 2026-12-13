@@ -1,5 +1,80 @@
 export type MidiNoteTrack = 'lead' | 'rhythm';
 export type MidiTrackFilter = 'both' | 'lead' | 'rhythm';
+export type MidiTranscriptionEngine =
+  | 'basic-pitch'
+  | 'muscriptor-small'
+  | 'muscriptor-medium';
+export type MuscriptorInstrumentPreset =
+  | 'all-guitars'
+  | 'acoustic-guitar'
+  | 'clean-electric'
+  | 'distorted-electric'
+  | 'bass'
+  | 'piano'
+  | 'all';
+
+export interface MuscriptorInstrumentPresetSpec {
+  id: MuscriptorInstrumentPreset;
+  label: string;
+  shortLabel: string;
+  groups: readonly string[];
+}
+
+export const MUSCRIPTOR_INSTRUMENT_PRESETS: readonly MuscriptorInstrumentPresetSpec[] =
+  [
+    {
+      id: 'all-guitars',
+      label: 'All Guitars ★',
+      shortLabel: 'All Guitars',
+      groups: [
+        'acoustic_guitar',
+        'clean_electric_guitar',
+        'distorted_electric_guitar',
+      ],
+    },
+    {
+      id: 'acoustic-guitar',
+      label: 'Acoustic Guitar',
+      shortLabel: 'Acoustic',
+      groups: ['acoustic_guitar'],
+    },
+    {
+      id: 'clean-electric',
+      label: 'Clean Electric',
+      shortLabel: 'Clean Elec',
+      groups: ['clean_electric_guitar'],
+    },
+    {
+      id: 'distorted-electric',
+      label: 'Distorted Electric',
+      shortLabel: 'Distorted',
+      groups: ['distorted_electric_guitar'],
+    },
+    {
+      id: 'bass',
+      label: 'Bass',
+      shortLabel: 'Bass',
+      groups: ['acoustic_bass', 'electric_bass'],
+    },
+    {
+      id: 'piano',
+      label: 'Piano / Keys',
+      shortLabel: 'Piano',
+      groups: ['acoustic_piano', 'electric_piano'],
+    },
+    {
+      id: 'all',
+      label: 'All Instruments',
+      shortLabel: 'All',
+      groups: [],
+    },
+  ];
+
+export const MUSCRIPTOR_GUITAR_INSTRUMENTS = new Set<string>([
+  'acoustic_guitar',
+  'clean_electric_guitar',
+  'distorted_electric_guitar',
+]);
 
 export interface MidiDualTrackLabels {
   lead: string;
@@ -78,6 +153,7 @@ export interface MidiNoteEvent {
   bendSemitones: number;
   preferredString?: number;
   track?: MidiNoteTrack;
+  instrument?: string;
 }
 
 export interface StoredProjectMidiTab {
@@ -90,6 +166,8 @@ export interface StoredProjectMidiTab {
   notes: MidiNoteEvent[];
   backend: 'webgpu' | 'wasm';
   createdAt: number;
+  engine?: MidiTranscriptionEngine;
+  instrumentPreset?: MuscriptorInstrumentPreset;
   trackLabels?: MidiDualTrackLabels;
   dedupedCount?: number;
 }

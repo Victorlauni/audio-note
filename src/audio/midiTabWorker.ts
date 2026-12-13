@@ -2,17 +2,21 @@
 
 import * as ort from 'onnxruntime-web/webgpu';
 import {
-  BASIC_PITCH_MODEL_SPEC,
   ensureBasicPitchInOpfs,
+  ensureMuscriptorMediumInOpfs,
+  ensureMuscriptorSmallInOpfs,
 } from '../storage/opfsModelCache';
 import {
   MIDI_PITCH_RANGES,
+  MUSCRIPTOR_INSTRUMENT_PRESETS,
   type MidiDualTrackLabels,
   type MidiNoteEvent,
   type MidiPitchRangePreset,
   type MidiTabProgress,
   type MidiTabScope,
   type MidiTabSource,
+  type MidiTranscriptionEngine,
+  type MuscriptorInstrumentPreset,
 } from '../types/midiTab';
 import {
   BASIC_PITCH_SAMPLE_RATE,
@@ -21,6 +25,21 @@ import {
   decodeBasicPitchFrames,
   mergeAndDeduplicateDualTrackNotes,
 } from './midiTabTools';
+import {
+  MT3_FULL_PLUS_GROUP_IDS,
+  MUSCRIPTOR_CHUNK_SAMPLES,
+  MUSCRIPTOR_MEL_BINS,
+  MUSCRIPTOR_MEL_FRAMES,
+  MuscriptorOpenNoteTracker,
+  TOKEN_EOS,
+  TOKEN_PAD,
+  TOKEN_UNK,
+  VOCAB_SIZE,
+  buildForbiddenTokenSet,
+  computeMuscriptorLogMel,
+  downsampleStereoTo16kMono,
+  encodeTiePrologueTokens,
+} from './muscriptorTools';
 import { downmixAndResampleTo22050 } from './musicAnalysisDsp';
 
 const ORT_WASM_CDN =
@@ -30,6 +49,11 @@ const HALF_OVERLAP_FRAMES = 15;
 const OVERLAP_SAMPLES = 30 * 256; // 7680
 const HOP_SAMPLES = AUDIO_N_SAMPLES - OVERLAP_SAMPLES; // 36164
 
+const MUSCRIPTOR_MAX_CHUNK_TOKENS = 1200;
+const MUSCRIPTOR_SMALL_BOS = 1393n;
+const MUSCRIPTOR_MEDIUM_BOS = 1395n;
+const MUSCRIPTOR_MEDIUM_LAYERS = 24;
+
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.wasmPaths = ORT_WASM_CDN;
 
@@ -37,6 +61,8 @@ export type MidiTabWorkerRequest =
   | {
       type: 'transcribe';
       jobId: number;
+      engine: MidiTranscriptionEngine;
+      instrumentPreset?: MuscriptorInstrumentPreset;
       scope: MidiTabScope;
       source: MidiTabSource;
       rangePreset: MidiPitchRangePreset;
@@ -63,6 +89,8 @@ export type MidiTabWorkerResponse =
   | {
       type: 'result';
       jobId: number;
+      engine: MidiTranscriptionEngine;
+      instrumentPreset?: MuscriptorInstrumentPreset;
       scope: MidiTabScope;
       source: MidiTabSource;
       rangePreset: MidiPitchRangePreset;
@@ -83,10 +111,40 @@ export type MidiTabWorkerResponse =
       message: string;
     };
 
-let cachedSession: ort.InferenceSession | null = null;
-let cachedBackend: 'webgpu' | 'wasm' = 'wasm';
+let cachedBasicPitch: { session: ort.InferenceSession; backend: 'webgpu' | 'wasm' } | null = null;
+let cachedMuscriptorSmall: {
+  cond: ort.InferenceSession;
+  lm: ort.InferenceSession;
+  backend: 'webgpu' | 'wasm';
+} | null = null;
+let cachedMuscriptorMedium: {
+  cond: ort.InferenceSession;
+  lm: ort.InferenceSession;
+} | null = null;
+
 let activeJobId = 0;
 let activeAbort: AbortController | null = null;
+
+async function releaseMuscriptorCaches(except?: 'small' | 'medium'): Promise<void> {
+  if (except !== 'small' && cachedMuscriptorSmall) {
+    try {
+      await cachedMuscriptorSmall.cond.release();
+      await cachedMuscriptorSmall.lm.release();
+    } catch {
+      // Ignore session release errors
+    }
+    cachedMuscriptorSmall = null;
+  }
+  if (except !== 'medium' && cachedMuscriptorMedium) {
+    try {
+      await cachedMuscriptorMedium.cond.release();
+      await cachedMuscriptorMedium.lm.release();
+    } catch {
+      // Ignore session release errors
+    }
+    cachedMuscriptorMedium = null;
+  }
+}
 
 function postProgress(jobId: number, progress: MidiTabProgress): void {
   self.postMessage({
@@ -96,25 +154,61 @@ function postProgress(jobId: number, progress: MidiTabProgress): void {
   } satisfies MidiTabWorkerResponse);
 }
 
-async function hasWebGpu(): Promise<boolean> {
-  if (typeof navigator === 'undefined' || !('gpu' in navigator)) return false;
+async function getWebGpuCapabilities(): Promise<{
+  supported: boolean;
+  hasShaderF16: boolean;
+}> {
+  if (typeof navigator === 'undefined' || !('gpu' in navigator)) {
+    return { supported: false, hasShaderF16: false };
+  }
   try {
     const gpu = (navigator as unknown as {
-      gpu?: { requestAdapter: () => Promise<unknown | null> };
+      gpu?: {
+        requestAdapter: () => Promise<{ features?: Set<string> } | null>;
+      };
     }).gpu;
-    return Boolean(await gpu?.requestAdapter());
+    const adapter = await gpu?.requestAdapter();
+    if (!adapter) return { supported: false, hasShaderF16: false };
+    return {
+      supported: true,
+      hasShaderF16: Boolean(adapter.features?.has('shader-f16')),
+    };
   } catch {
-    return false;
+    return { supported: false, hasShaderF16: false };
   }
 }
 
-async function getSession(
+async function createSessionWithFallback(
+  source: ArrayBuffer | Uint8Array,
+  preferWebGpu: boolean,
+  externalData?: ort.InferenceSession.SessionOptions['externalData'],
+): Promise<{ session: ort.InferenceSession; backend: 'webgpu' | 'wasm' }> {
+  const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
+  if (preferWebGpu) {
+    try {
+      const session = await ort.InferenceSession.create(bytes, {
+        executionProviders: ['webgpu'],
+        graphOptimizationLevel: 'all',
+        ...(externalData ? { externalData } : {}),
+      });
+      return { session, backend: 'webgpu' };
+    } catch {
+      // Fall back to CPU WASM if WebGPU session creation fails
+    }
+  }
+  const session = await ort.InferenceSession.create(bytes, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+    ...(externalData ? { externalData } : {}),
+  });
+  return { session, backend: 'wasm' };
+}
+
+async function getBasicPitchSession(
   jobId: number,
   signal: AbortSignal,
 ): Promise<{ session: ort.InferenceSession; backend: 'webgpu' | 'wasm' }> {
-  if (cachedSession) {
-    return { session: cachedSession, backend: cachedBackend };
-  }
+  if (cachedBasicPitch) return cachedBasicPitch;
 
   let lastReport = 0;
   const buffer = await ensureBasicPitchInOpfs({
@@ -125,7 +219,7 @@ async function getSession(
       lastReport = now;
       postProgress(jobId, {
         phase: 'downloading',
-        message: `Downloading ${BASIC_PITCH_MODEL_SPEC.label} (${BASIC_PITCH_MODEL_SPEC.approxLabel})...`,
+        message: 'Downloading Spotify Basic Pitch (~230 kB)...',
         progress: totalBytes > 0 ? Math.min(1, downloadedBytes / totalBytes) : 0,
         downloadedBytes,
         totalBytes,
@@ -134,36 +228,119 @@ async function getSession(
   });
 
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+  const caps = await getWebGpuCapabilities();
+  cachedBasicPitch = await createSessionWithFallback(buffer, caps.supported);
+  return cachedBasicPitch;
+}
 
-  const canWebGpu = await hasWebGpu();
-  let session: ort.InferenceSession;
-  let backend: 'webgpu' | 'wasm' = canWebGpu ? 'webgpu' : 'wasm';
+async function getMuscriptorSmallSessions(
+  jobId: number,
+  signal: AbortSignal,
+): Promise<{
+  cond: ort.InferenceSession;
+  lm: ort.InferenceSession;
+  backend: 'webgpu' | 'wasm';
+}> {
+  if (cachedMuscriptorSmall) return cachedMuscriptorSmall;
+  await releaseMuscriptorCaches('small');
 
-  if (canWebGpu) {
-    try {
-      session = await ort.InferenceSession.create(buffer, {
-        executionProviders: ['webgpu'],
-        graphOptimizationLevel: 'all',
+  let lastReport = 0;
+  const { condBuffer, lmBuffer } = await ensureMuscriptorSmallInOpfs({
+    signal,
+    onProgress: (downloadedBytes, totalBytes) => {
+      const now = performance.now();
+      if (now - lastReport < 90 && downloadedBytes < totalBytes) return;
+      lastReport = now;
+      postProgress(jobId, {
+        phase: 'downloading',
+        message: 'Downloading MuScriptor Small (~393 MB)...',
+        progress: totalBytes > 0 ? Math.min(1, downloadedBytes / totalBytes) : 0,
+        downloadedBytes,
+        totalBytes,
       });
-      backend = 'webgpu';
-    } catch {
-      session = await ort.InferenceSession.create(buffer, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all',
-      });
-      backend = 'wasm';
-    }
-  } else {
-    session = await ort.InferenceSession.create(buffer, {
-      executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-    });
-    backend = 'wasm';
+    },
+  });
+
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+  postProgress(jobId, {
+    phase: 'transcribing',
+    message: 'Initializing MuScriptor Small ONNX sessions...',
+    progress: 0.04,
+  });
+
+  const caps = await getWebGpuCapabilities();
+  const condRes = await createSessionWithFallback(condBuffer, caps.supported);
+  const lmRes = await createSessionWithFallback(lmBuffer, caps.supported);
+
+  cachedMuscriptorSmall = {
+    cond: condRes.session,
+    lm: lmRes.session,
+    backend: lmRes.backend,
+  };
+  return cachedMuscriptorSmall;
+}
+
+async function getMuscriptorMediumSessions(
+  jobId: number,
+  signal: AbortSignal,
+): Promise<{
+  cond: ort.InferenceSession;
+  lm: ort.InferenceSession;
+  backend: 'webgpu';
+}> {
+  const caps = await getWebGpuCapabilities();
+  if (!caps.supported || !caps.hasShaderF16) {
+    throw new Error(
+      'MuScriptor Medium requires a browser and GPU with WebGPU shader-f16 support. Use MuScriptor Small or Basic Pitch instead.',
+    );
   }
+  if (cachedMuscriptorMedium) {
+    return { ...cachedMuscriptorMedium, backend: 'webgpu' };
+  }
+  await releaseMuscriptorCaches('medium');
 
-  cachedSession = session;
-  cachedBackend = backend;
-  return { session, backend };
+  let lastReport = 0;
+  const { condBuffer, condDataBuffer, lmBuffer, lmDataBuffer } =
+    await ensureMuscriptorMediumInOpfs({
+      signal,
+      onProgress: (downloadedBytes, totalBytes) => {
+        const now = performance.now();
+        if (now - lastReport < 90 && downloadedBytes < totalBytes) return;
+        lastReport = now;
+        postProgress(jobId, {
+          phase: 'downloading',
+          message: 'Downloading MuScriptor Medium (~588 MB)...',
+          progress: totalBytes > 0 ? Math.min(1, downloadedBytes / totalBytes) : 0,
+          downloadedBytes,
+          totalBytes,
+        });
+      },
+    });
+
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+  postProgress(jobId, {
+    phase: 'transcribing',
+    message: 'Initializing MuScriptor Medium WebGPU FP16 sessions...',
+    progress: 0.04,
+  });
+
+  const cond = await ort.InferenceSession.create(new Uint8Array(condBuffer), {
+    executionProviders: ['webgpu'],
+    graphOptimizationLevel: 'all',
+    externalData: [
+      { path: 'conditioner.onnx.data', data: new Uint8Array(condDataBuffer) },
+    ],
+  });
+  const lm = await ort.InferenceSession.create(new Uint8Array(lmBuffer), {
+    executionProviders: ['webgpu'],
+    graphOptimizationLevel: 'all',
+    externalData: [
+      { path: 'model.onnx.data', data: new Uint8Array(lmDataBuffer) },
+    ],
+  });
+
+  cachedMuscriptorMedium = { cond, lm };
+  return { cond, lm, backend: 'webgpu' };
 }
 
 function resolveOutputNames(
@@ -360,11 +537,418 @@ async function runSingleBasicPitchPass(params: {
   }));
 }
 
+function resolveInstrumentConditioning(
+  preset: MuscriptorInstrumentPreset | undefined,
+): { groupIds: number[]; forbidden: Set<number> } {
+  const spec =
+    MUSCRIPTOR_INSTRUMENT_PRESETS.find((p) => p.id === preset) ??
+    MUSCRIPTOR_INSTRUMENT_PRESETS[0];
+  const groupIds: number[] = [];
+  for (const name of spec.groups) {
+    const gid = MT3_FULL_PLUS_GROUP_IDS[name];
+    if (gid !== undefined) groupIds.push(gid);
+  }
+  return {
+    groupIds,
+    forbidden: buildForbiddenTokenSet(spec.groups),
+  };
+}
+
+function pickGreedyToken(
+  logitsData: Float32Array,
+  offset: number,
+  forbidden: Set<number>,
+): number {
+  let bestIdx = TOKEN_EOS;
+  let bestVal = -Infinity;
+  const end = Math.min(logitsData.length, offset + VOCAB_SIZE);
+  for (let i = offset; i < end; i++) {
+    const tok = i - offset;
+    if (tok === TOKEN_PAD || tok === TOKEN_UNK || forbidden.has(tok)) continue;
+    const val = logitsData[i];
+    if (val > bestVal) {
+      bestVal = val;
+      bestIdx = tok;
+    }
+  }
+  return bestIdx;
+}
+
+async function runMuscriptorSmallPass(params: {
+  cond: ort.InferenceSession;
+  lm: ort.InferenceSession;
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  rangePreset: MidiPitchRangePreset;
+  rangeStart: number;
+  rangeEnd: number;
+  instrumentPreset?: MuscriptorInstrumentPreset;
+  jobId: number;
+  signal: AbortSignal;
+  progressBase: number;
+  progressSpan: number;
+  passLabel?: string;
+}): Promise<MidiNoteEvent[] | null> {
+  const {
+    cond,
+    lm,
+    left,
+    right,
+    sampleRate,
+    rangePreset,
+    rangeStart,
+    rangeEnd,
+    instrumentPreset,
+    jobId,
+    signal,
+    progressBase,
+    progressSpan,
+    passLabel,
+  } = params;
+
+  const mono = downsampleStereoTo16kMono(left, right, sampleRate);
+  const numChunks = Math.max(1, Math.ceil(mono.length / MUSCRIPTOR_CHUNK_SAMPLES));
+  const { groupIds, forbidden } = resolveInstrumentConditioning(instrumentPreset);
+
+  const instArray =
+    groupIds.length > 0
+      ? BigInt64Array.from(groupIds, (g) => BigInt(g + 2))
+      : new BigInt64Array([1n]);
+  const instTensor = new ort.Tensor('int64', instArray, [1, instArray.length]);
+  const dsTensor = new ort.Tensor('int64', new BigInt64Array([1n]), [1, 1]);
+  const emptyPrefix = new ort.Tensor('float32', new Float32Array(0), [1, 0, 768]);
+
+  const tracker = new MuscriptorOpenNoteTracker();
+  const chunkBuf = new Float32Array(MUSCRIPTOR_CHUNK_SAMPLES);
+
+  try {
+    for (let c = 0; c < numChunks; c++) {
+      if (signal.aborted || activeJobId !== jobId) return null;
+
+      chunkBuf.fill(0);
+      const srcStart = c * MUSCRIPTOR_CHUNK_SAMPLES;
+      const slice = mono.subarray(srcStart, srcStart + MUSCRIPTOR_CHUNK_SAMPLES);
+      chunkBuf.set(slice, 0);
+
+      const seekTime = c * 5;
+      const nextSeekTime = c + 1 < numChunks ? (c + 1) * 5 : null;
+      tracker.beginChunk(seekTime, nextSeekTime);
+
+      const tieTokens =
+        c > 0 ? encodeTiePrologueTokens(tracker.openKeys()) : [];
+      for (const tok of tieTokens) {
+        tracker.feedToken(tok);
+      }
+
+      const audioTensor = new ort.Tensor('float32', chunkBuf, [
+        1,
+        MUSCRIPTOR_CHUNK_SAMPLES,
+      ]);
+      let prefixTensor: ort.Tensor | null = null;
+      let pastK: ort.Tensor | null = null;
+      let pastV: ort.Tensor | null = null;
+
+      try {
+        const condOut = await cond.run({
+          audio: audioTensor,
+          instrument: instTensor,
+          dataset: dsTensor,
+        });
+        prefixTensor = condOut.prefix;
+
+        const prefillTokens = BigInt64Array.from([
+          MUSCRIPTOR_SMALL_BOS,
+          ...tieTokens.map((t) => BigInt(t)),
+        ]);
+        let curTokens = new ort.Tensor('int64', prefillTokens, [
+          1,
+          prefillTokens.length,
+        ]);
+        pastK = new ort.Tensor('float32', new Float32Array(0), [14, 1, 0, 12, 64]);
+        pastV = new ort.Tensor('float32', new Float32Array(0), [14, 1, 0, 12, 64]);
+
+        for (let step = 0; step < MUSCRIPTOR_MAX_CHUNK_TOKENS; step++) {
+          if (signal.aborted || activeJobId !== jobId) {
+            curTokens.dispose();
+            return null;
+          }
+
+          if (step % 16 === 0) {
+            const chunkFrac = (c + Math.min(0.95, step / 400)) / numChunks;
+            postProgress(jobId, {
+              phase: 'transcribing',
+              message: passLabel
+                ? `MuScriptor ${passLabel} · chunk ${c + 1}/${numChunks} (${step} tok)...`
+                : `MuScriptor Small · chunk ${c + 1}/${numChunks} (${step} tok)...`,
+              progress: progressBase + progressSpan * chunkFrac,
+            });
+          }
+
+          const lmOut: Record<string, ort.Tensor> = await lm.run({
+            tokens: curTokens,
+            prefix: step === 0 ? (prefixTensor ?? emptyPrefix) : emptyPrefix,
+            past_k: pastK!,
+            past_v: pastV!,
+          });
+          curTokens.dispose();
+          pastK?.dispose();
+          pastV?.dispose();
+
+          if (step === 0) {
+            prefixTensor?.dispose();
+            prefixTensor = null;
+          }
+
+          pastK = lmOut.present_k;
+          pastV = lmOut.present_v;
+
+          const logitsTensor = lmOut.logits;
+          const logitsData = (await logitsTensor.getData()) as Float32Array;
+          const stride = logitsTensor.dims[logitsTensor.dims.length - 1] || VOCAB_SIZE;
+          const offset = Math.max(0, logitsData.length - stride);
+          logitsTensor.dispose();
+
+          const nextTok = pickGreedyToken(logitsData, offset, forbidden);
+          if (nextTok === TOKEN_EOS) break;
+
+          tracker.feedToken(nextTok);
+          curTokens = new ort.Tensor(
+            'int64',
+            new BigInt64Array([BigInt(nextTok)]),
+            [1, 1],
+          );
+        }
+      } finally {
+        audioTensor.dispose();
+        prefixTensor?.dispose();
+        pastK?.dispose();
+        pastV?.dispose();
+      }
+    }
+  } finally {
+    instTensor.dispose();
+    dsTensor.dispose();
+    emptyPrefix.dispose();
+  }
+
+  const bounds = MIDI_PITCH_RANGES[rangePreset];
+  return tracker
+    .finish()
+    .filter((ev) => ev.midi >= bounds.minMidi && ev.midi <= bounds.maxMidi)
+    .map((ev) => {
+      const start = Number((rangeStart + ev.start).toFixed(3));
+      const maxDur = Math.max(0.035, rangeEnd - start);
+      return {
+        ...ev,
+        start,
+        duration: Number(Math.min(ev.duration, maxDur).toFixed(3)),
+      };
+    })
+    .filter((ev) => ev.start < rangeEnd);
+}
+
+async function runMuscriptorMediumPass(params: {
+  cond: ort.InferenceSession;
+  lm: ort.InferenceSession;
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  rangePreset: MidiPitchRangePreset;
+  rangeStart: number;
+  rangeEnd: number;
+  instrumentPreset?: MuscriptorInstrumentPreset;
+  jobId: number;
+  signal: AbortSignal;
+  progressBase: number;
+  progressSpan: number;
+  passLabel?: string;
+}): Promise<MidiNoteEvent[] | null> {
+  const {
+    cond,
+    lm,
+    left,
+    right,
+    sampleRate,
+    rangePreset,
+    rangeStart,
+    rangeEnd,
+    instrumentPreset,
+    jobId,
+    signal,
+    progressBase,
+    progressSpan,
+    passLabel,
+  } = params;
+
+  const mono = downsampleStereoTo16kMono(left, right, sampleRate);
+  const numChunks = Math.max(1, Math.ceil(mono.length / MUSCRIPTOR_CHUNK_SAMPLES));
+  const { groupIds, forbidden } = resolveInstrumentConditioning(instrumentPreset);
+
+  // Medium conditioner adds +2 internally, so raw group IDs or -1 (unconditional)
+  const instArray =
+    groupIds.length > 0
+      ? BigInt64Array.from(groupIds, (g) => BigInt(g))
+      : new BigInt64Array([-1n]);
+  const instTensor = new ort.Tensor('int64', instArray, [1, instArray.length]);
+  const dsTensor = new ort.Tensor('int64', new BigInt64Array([-1n]), [1, 1]);
+  const emptyCond = new ort.Tensor('float16', new Uint16Array(0), [1, 0, 1024]);
+
+  const tracker = new MuscriptorOpenNoteTracker();
+  const chunkBuf = new Float32Array(MUSCRIPTOR_CHUNK_SAMPLES);
+
+  try {
+    for (let c = 0; c < numChunks; c++) {
+      if (signal.aborted || activeJobId !== jobId) return null;
+
+      chunkBuf.fill(0);
+      const srcStart = c * MUSCRIPTOR_CHUNK_SAMPLES;
+      chunkBuf.set(mono.subarray(srcStart, srcStart + MUSCRIPTOR_CHUNK_SAMPLES), 0);
+
+      const seekTime = c * 5;
+      const nextSeekTime = c + 1 < numChunks ? (c + 1) * 5 : null;
+      tracker.beginChunk(seekTime, nextSeekTime);
+
+      const tieTokens =
+        c > 0 ? encodeTiePrologueTokens(tracker.openKeys()) : [];
+      for (const tok of tieTokens) {
+        tracker.feedToken(tok);
+      }
+
+      const logMel = computeMuscriptorLogMel(chunkBuf);
+      const logMelTensor = new ort.Tensor('float32', logMel, [
+        1,
+        MUSCRIPTOR_MEL_FRAMES,
+        MUSCRIPTOR_MEL_BINS,
+      ]);
+
+      let condEmbeds: ort.Tensor | null = null;
+      let kvTensors: Array<{ key: ort.Tensor; value: ort.Tensor }> = [];
+
+      try {
+        const condOut = await cond.run({
+          log_mel: logMelTensor,
+          instrument_ids: instTensor,
+          dataset_ids: dsTensor,
+        });
+        condEmbeds = condOut.condition_embeds;
+
+        for (let l = 0; l < MUSCRIPTOR_MEDIUM_LAYERS; l++) {
+          kvTensors.push({
+            key: new ort.Tensor('float16', new Uint16Array(0), [1, 16, 0, 64]),
+            value: new ort.Tensor('float16', new Uint16Array(0), [1, 16, 0, 64]),
+          });
+        }
+
+        const prefillTokens = BigInt64Array.from([
+          MUSCRIPTOR_MEDIUM_BOS,
+          ...tieTokens.map((t) => BigInt(t)),
+        ]);
+        let curTokens = new ort.Tensor('int64', prefillTokens, [
+          1,
+          prefillTokens.length,
+        ]);
+
+        for (let step = 0; step < MUSCRIPTOR_MAX_CHUNK_TOKENS; step++) {
+          if (signal.aborted || activeJobId !== jobId) {
+            curTokens.dispose();
+            return null;
+          }
+
+          if (step % 16 === 0) {
+            const chunkFrac = (c + Math.min(0.95, step / 400)) / numChunks;
+            postProgress(jobId, {
+              phase: 'transcribing',
+              message: passLabel
+                ? `MuScriptor ${passLabel} · chunk ${c + 1}/${numChunks} (${step} tok)...`
+                : `MuScriptor Medium · chunk ${c + 1}/${numChunks} (${step} tok)...`,
+              progress: progressBase + progressSpan * chunkFrac,
+            });
+          }
+
+          const feeds: Record<string, ort.Tensor> = {
+            input_ids: curTokens,
+            condition_embeds: step === 0 ? (condEmbeds ?? emptyCond) : emptyCond,
+          };
+          for (let l = 0; l < MUSCRIPTOR_MEDIUM_LAYERS; l++) {
+            feeds[`past_key_values.${l}.key`] = kvTensors[l].key;
+            feeds[`past_key_values.${l}.value`] = kvTensors[l].value;
+          }
+
+          const lmOut: Record<string, ort.Tensor> = await lm.run(feeds);
+          curTokens.dispose();
+          for (const kv of kvTensors) {
+            kv.key.dispose();
+            kv.value.dispose();
+          }
+          kvTensors = [];
+
+          if (step === 0) {
+            condEmbeds?.dispose();
+            condEmbeds = null;
+          }
+
+          for (let l = 0; l < MUSCRIPTOR_MEDIUM_LAYERS; l++) {
+            kvTensors.push({
+              key: lmOut[`present.${l}.key`],
+              value: lmOut[`present.${l}.value`],
+            });
+          }
+
+          const logitsTensor = lmOut.logits;
+          const logitsData = (await logitsTensor.getData()) as Float32Array;
+          const stride = logitsTensor.dims[logitsTensor.dims.length - 1] || 1395;
+          const offset = Math.max(0, logitsData.length - stride);
+          logitsTensor.dispose();
+
+          const nextTok = pickGreedyToken(logitsData, offset, forbidden);
+          if (nextTok === TOKEN_EOS) break;
+
+          tracker.feedToken(nextTok);
+          curTokens = new ort.Tensor(
+            'int64',
+            new BigInt64Array([BigInt(nextTok)]),
+            [1, 1],
+          );
+        }
+      } finally {
+        logMelTensor.dispose();
+        condEmbeds?.dispose();
+        for (const kv of kvTensors) {
+          kv.key.dispose();
+          kv.value.dispose();
+        }
+      }
+    }
+  } finally {
+    instTensor.dispose();
+    dsTensor.dispose();
+    emptyCond.dispose();
+  }
+
+  const bounds = MIDI_PITCH_RANGES[rangePreset];
+  return tracker
+    .finish()
+    .filter((ev) => ev.midi >= bounds.minMidi && ev.midi <= bounds.maxMidi)
+    .map((ev) => {
+      const start = Number((rangeStart + ev.start).toFixed(3));
+      const maxDur = Math.max(0.035, rangeEnd - start);
+      return {
+        ...ev,
+        start,
+        duration: Number(Math.min(ev.duration, maxDur).toFixed(3)),
+      };
+    })
+    .filter((ev) => ev.start < rangeEnd);
+}
+
 async function handleTranscribe(
   req: Extract<MidiTabWorkerRequest, { type: 'transcribe' }>,
 ): Promise<void> {
   const {
     jobId,
+    engine,
+    instrumentPreset,
     scope,
     source,
     rangePreset,
@@ -385,7 +969,75 @@ async function handleTranscribe(
   const { signal } = abortController;
 
   try {
-    const { session, backend } = await getSession(jobId, signal);
+    let backend: 'webgpu' | 'wasm' = 'wasm';
+    let runPass: (args: {
+      left: Float32Array;
+      right: Float32Array;
+      progressBase: number;
+      progressSpan: number;
+      passLabel?: string;
+    }) => Promise<MidiNoteEvent[] | null>;
+
+    if (engine === 'muscriptor-medium') {
+      const sessions = await getMuscriptorMediumSessions(jobId, signal);
+      backend = sessions.backend;
+      runPass = (args) =>
+        runMuscriptorMediumPass({
+          cond: sessions.cond,
+          lm: sessions.lm,
+          left: args.left,
+          right: args.right,
+          sampleRate,
+          rangePreset,
+          rangeStart,
+          rangeEnd,
+          instrumentPreset,
+          jobId,
+          signal,
+          progressBase: args.progressBase,
+          progressSpan: args.progressSpan,
+          passLabel: args.passLabel,
+        });
+    } else if (engine === 'muscriptor-small') {
+      const sessions = await getMuscriptorSmallSessions(jobId, signal);
+      backend = sessions.backend;
+      runPass = (args) =>
+        runMuscriptorSmallPass({
+          cond: sessions.cond,
+          lm: sessions.lm,
+          left: args.left,
+          right: args.right,
+          sampleRate,
+          rangePreset,
+          rangeStart,
+          rangeEnd,
+          instrumentPreset,
+          jobId,
+          signal,
+          progressBase: args.progressBase,
+          progressSpan: args.progressSpan,
+          passLabel: args.passLabel,
+        });
+    } else {
+      const bp = await getBasicPitchSession(jobId, signal);
+      backend = bp.backend;
+      runPass = (args) =>
+        runSingleBasicPitchPass({
+          session: bp.session,
+          left: args.left,
+          right: args.right,
+          sampleRate,
+          rangePreset,
+          rangeStart,
+          rangeEnd,
+          jobId,
+          signal,
+          progressBase: args.progressBase,
+          progressSpan: args.progressSpan,
+          passLabel: args.passLabel,
+        });
+    }
+
     if (signal.aborted || activeJobId !== jobId) {
       self.postMessage({ type: 'cancelled', jobId } satisfies MidiTabWorkerResponse);
       return;
@@ -396,16 +1048,9 @@ async function handleTranscribe(
       Boolean(secondaryLeft && secondaryRight && secondaryLeft.length > 0);
 
     if (isDualPass && secondaryLeft && secondaryRight) {
-      const leadEvents = await runSingleBasicPitchPass({
-        session,
+      const leadEvents = await runPass({
         left,
         right,
-        sampleRate,
-        rangePreset,
-        rangeStart,
-        rangeEnd,
-        jobId,
-        signal,
         progressBase: 0.08,
         progressSpan: 0.4,
         passLabel: trackLabels?.lead ?? 'Lead / Sub-A',
@@ -415,16 +1060,9 @@ async function handleTranscribe(
         return;
       }
 
-      const rhythmEvents = await runSingleBasicPitchPass({
-        session,
+      const rhythmEvents = await runPass({
         left: secondaryLeft,
         right: secondaryRight,
-        sampleRate,
-        rangePreset,
-        rangeStart,
-        rangeEnd,
-        jobId,
-        signal,
         progressBase: 0.48,
         progressSpan: 0.4,
         passLabel: trackLabels?.rhythm ?? 'Rhythm / Sub-B',
@@ -448,6 +1086,8 @@ async function handleTranscribe(
       self.postMessage({
         type: 'result',
         jobId,
+        engine,
+        instrumentPreset,
         scope,
         source,
         rangePreset,
@@ -461,16 +1101,9 @@ async function handleTranscribe(
       return;
     }
 
-    const singleEvents = await runSingleBasicPitchPass({
-      session,
+    const singleEvents = await runPass({
       left,
       right,
-      sampleRate,
-      rangePreset,
-      rangeStart,
-      rangeEnd,
-      jobId,
-      signal,
       progressBase: 0.1,
       progressSpan: 0.78,
     });
@@ -488,6 +1121,8 @@ async function handleTranscribe(
     self.postMessage({
       type: 'result',
       jobId,
+      engine,
+      instrumentPreset,
       scope,
       source,
       rangePreset,

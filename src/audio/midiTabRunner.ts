@@ -4,6 +4,8 @@ import type {
   MidiTabProgress,
   MidiTabScope,
   MidiTabSource,
+  MidiTranscriptionEngine,
+  MuscriptorInstrumentPreset,
   StoredProjectMidiTab,
 } from '../types/midiTab';
 import type { MidiTabWorkerRequest, MidiTabWorkerResponse } from './midiTabWorker';
@@ -17,6 +19,8 @@ export class MidiTabCancelledError extends Error {
 
 export interface TranscribeMidiParams {
   projectId: string;
+  engine: MidiTranscriptionEngine;
+  instrumentPreset?: MuscriptorInstrumentPreset;
   scope: MidiTabScope;
   source: MidiTabSource;
   rangePreset: MidiPitchRangePreset;
@@ -72,6 +76,8 @@ export class MidiTabRunner {
 
       job.resolve({
         projectId: job.params.projectId,
+        engine: msg.engine,
+        instrumentPreset: msg.instrumentPreset,
         scope: msg.scope,
         source: msg.source,
         rangePreset: msg.rangePreset,
@@ -124,6 +130,8 @@ export class MidiTabRunner {
       const req: MidiTabWorkerRequest = {
         type: 'transcribe',
         jobId,
+        engine: params.engine,
+        instrumentPreset: params.instrumentPreset,
         scope: params.scope,
         source: params.source,
         rangePreset: params.rangePreset,
