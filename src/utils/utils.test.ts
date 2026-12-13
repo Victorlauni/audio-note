@@ -17,7 +17,7 @@ import {
 } from '../storage/eqTemplates';
 import { PROJECT_SCHEMA_VERSION, type ProjectRecord } from '../types/project';
 import { parseImportedProjectJson, serializeProjectForExport } from './projectJson';
-import { formatTime } from './time';
+import { formatTime, parseTimestamp } from './time';
 
 describe('formatTime', () => {
   it('formats null, undefined, and non-finite inputs as --:--', () => {
@@ -32,6 +32,27 @@ describe('formatTime', () => {
     expect(formatTime(54.2)).toBe('00:54.2');
     expect(formatTime(222.05)).toBe('03:42.1');
     expect(formatTime(59.99)).toBe('01:00.0');
+  });
+});
+
+describe('parseTimestamp', () => {
+  it('parses plain seconds, mm:ss(.d), and hh:mm:ss(.d) cleanly', () => {
+    expect(parseTimestamp('83')).toBe(83);
+    expect(parseTimestamp('83.5')).toBe(83.5);
+    expect(parseTimestamp('1:23')).toBe(83);
+    expect(parseTimestamp('01:23.5')).toBe(83.5);
+    expect(parseTimestamp(':45')).toBe(45);
+    expect(parseTimestamp('1:02:03.5')).toBe(3723.5);
+  });
+
+  it('rejects invalid, empty, negative, or out-of-range timestamps', () => {
+    expect(parseTimestamp('')).toBeNull();
+    expect(parseTimestamp('   ')).toBeNull();
+    expect(parseTimestamp('-5')).toBeNull();
+    expect(parseTimestamp('1:60')).toBeNull();
+    expect(parseTimestamp('1:60:00')).toBeNull();
+    expect(parseTimestamp('abc')).toBeNull();
+    expect(parseTimestamp('1:2:3:4')).toBeNull();
   });
 });
 

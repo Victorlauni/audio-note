@@ -12,6 +12,7 @@ import {
 } from '../audio/wavExport';
 import {
   STEM_DISPLAY_ORDER,
+  STEM_MIX_PRESETS,
   createDefaultStemMixerState,
   createMixPresetState,
   getEffectiveStemGains,
@@ -82,7 +83,10 @@ describe('stem mixer state & multi-solo resolution', () => {
     expect(gains.bass).toBe(0);
   });
 
-  it('creates backing track preset by muting guitar only', () => {
+  it('creates backing track preset by muting guitar only and uses clear "Guitar" label', () => {
+    const guitarPreset = STEM_MIX_PRESETS.find((p) => p.id === 'solo-guitar');
+    expect(guitarPreset?.label).toBe('Guitar');
+
     const gains = getEffectiveStemGains(createMixPresetState('backing'));
     expect(gains.guitar).toBe(0);
     expect(gains.bass).toBe(1);

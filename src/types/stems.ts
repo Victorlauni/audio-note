@@ -129,7 +129,7 @@ export interface StemMixPresetInfo {
 
 export const STEM_MIX_PRESETS: readonly StemMixPresetInfo[] = [
   { id: 'full', label: 'Full Mix', description: 'All 6 stems at 100%' },
-  { id: 'solo-guitar', label: 'Solo Guitar', description: 'Isolate guitar stem' },
+  { id: 'solo-guitar', label: 'Guitar', description: 'Isolate guitar stem' },
   { id: 'backing', label: 'Backing Track', description: 'Mute guitar, play along' },
   { id: 'guitar-bass', label: 'Guitar + Bass', description: 'Isolate guitar and bass' },
   { id: 'drums-bass', label: 'Drums + Bass', description: 'Pocket rhythm backing' },

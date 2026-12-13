@@ -147,6 +147,8 @@ export default function App() {
   const [stemMixer, setStemMixer] = useState<StemMixerState>(() =>
     createDefaultStemMixerState(),
   );
+  const stemMixerRef = useRef<StemMixerState>(stemMixer);
+  stemMixerRef.current = stemMixer;
   const [appliedStemMixer, setAppliedStemMixer] = useState<StemMixerState>(() =>
     createDefaultStemMixerState(),
   );
@@ -717,7 +719,9 @@ export default function App() {
         setProjectStems(separated);
         setStemProgress(null);
 
-        const nextMixer = projectStems ? stemMixer : createDefaultStemMixerState();
+        const nextMixer = projectStems
+          ? stemMixerRef.current
+          : createDefaultStemMixerState();
         setStemMixer(nextMixer);
         setAppliedStemMixer(nextMixer);
         await engine.setStemBuffers(separated, nextMixer);
@@ -745,7 +749,6 @@ export default function App() {
       refreshCachedModels,
       refreshStorageStats,
       showToast,
-      stemMixer,
       stemPrecision,
       webGpuSupport.supported,
     ],
@@ -1054,7 +1057,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName || '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
 
       if (e.key === 'Escape') {
         setModal(null);
@@ -1375,6 +1378,7 @@ export default function App() {
                 loop={activeProject.loop}
                 disabled={!hasMediaBlob}
                 onTogglePlay={handleTogglePlay}
+                onSeek={handleSeek}
                 onNudge={handleNudge}
                 onSetA={handleSetA}
                 onSetB={handleSetB}

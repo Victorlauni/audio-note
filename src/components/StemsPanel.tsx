@@ -54,6 +54,83 @@ function estimateChunks(seconds: number): number {
   return 1 + Math.ceil((seconds - 4) / 2);
 }
 
+function getProgressMeta(progress: StemSeparationProgress, isUpgrade: boolean) {
+  const pct = Math.round(clamp(progress.progress, 0, 1) * 100);
+  const phaseLabel =
+    progress.phase === 'downloading'
+      ? 'Downloading ONNX Model'
+      : progress.phase === 'initializing'
+        ? 'Preparing Runtime'
+        : progress.phase === 'separating'
+          ? isUpgrade
+            ? 'Upgrading to Full Song (Loop Stems Active)'
+            : 'Running 6-Stem Separation'
+          : 'Finalizing Mix & Guitar Waveform';
+  const counterText =
+    progress.phase === 'downloading' &&
+    progress.downloadedBytes !== undefined &&
+    progress.totalBytes
+      ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)} (${pct}%)`
+      : progress.currentChunk && progress.totalChunks
+        ? `Chunk ${progress.currentChunk} / ${progress.totalChunks} (${pct}%)`
+        : `${pct}%`;
+  return { pct, phaseLabel, counterText };
+}
+
+function SeparationProgressBanner({
+  progress,
+  isUpgrade,
+  onCancel,
+}: {
+  progress: StemSeparationProgress;
+  isUpgrade: boolean;
+  onCancel: () => void;
+}) {
+  const { pct, phaseLabel, counterText } = getProgressMeta(progress, isUpgrade);
+
+  return (
+    <div
+      className={
+        isUpgrade
+          ? 'bg-[var(--bg-card)] border border-[var(--accent-primary)]/40 rounded-lg p-3 space-y-2'
+          : 'bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl p-4 space-y-3'
+      }
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <Loader2 className="w-4 h-4 text-[var(--accent-primary)] animate-spin" />
+          <span className="text-xs sm:text-sm font-semibold text-[var(--text-primary)]">
+            {phaseLabel}
+          </span>
+          <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--bg-app)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+            {progress.precision.toUpperCase()} · {progress.backend.toUpperCase()}
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onCancel}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--bg-app)] border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 transition cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+          <span>Cancel</span>
+        </button>
+      </div>
+
+      <div className="w-full h-2 rounded-full bg-[var(--bg-app)] border border-[var(--border-subtle)] overflow-hidden">
+        <div
+          className="h-full bg-[var(--accent-primary)] transition-[width] duration-150"
+          style={{ width: `${Math.max(4, pct)}%` }}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)] font-mono">
+        <span>{progress.message}</span>
+        <span>{counterText}</span>
+      </div>
+    </div>
+  );
+}
+
 export function StemsPanel({
   stems,
   mixer,
@@ -131,60 +208,14 @@ export function StemsPanel({
     onChangeMixer(createMixPresetState(presetId));
   };
 
-  // --- STATE 2: RUNNING PROGRESS ---
-  if (progress) {
-    const pct = Math.round(clamp(progress.progress, 0, 1) * 100);
-    const phaseLabel =
-      progress.phase === 'downloading'
-        ? 'Downloading ONNX Model'
-        : progress.phase === 'initializing'
-          ? 'Preparing Runtime'
-          : progress.phase === 'separating'
-            ? 'Running 6-Stem Separation'
-            : 'Finalizing Mix & Guitar Waveform';
-
+  // --- STATE 1 & 2: INITIAL SEPARATION (NO CACHED STEMS YET) ---
+  if (!stems && progress) {
     return (
-      <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <Loader2 className="w-4 h-4 text-[var(--accent-primary)] animate-spin" />
-            <span className="text-sm font-semibold text-[var(--text-primary)]">
-              {phaseLabel}
-            </span>
-            <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
-              {progress.precision.toUpperCase()} · {progress.backend.toUpperCase()}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={onCancel}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--bg-card)] border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 transition cursor-pointer"
-          >
-            <X className="w-3.5 h-3.5" />
-            <span>Cancel</span>
-          </button>
-        </div>
-
-        <div className="w-full h-2.5 rounded-full bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
-          <div
-            className="h-full bg-[var(--accent-primary)] transition-[width] duration-150"
-            style={{ width: `${Math.max(4, pct)}%` }}
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)] font-mono">
-          <span>{progress.message}</span>
-          <span>
-            {progress.phase === 'downloading' &&
-            progress.downloadedBytes !== undefined &&
-            progress.totalBytes
-              ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)} (${pct}%)`
-              : progress.currentChunk && progress.totalChunks
-                ? `Chunk ${progress.currentChunk} / ${progress.totalChunks} (${pct}%)`
-                : `${pct}%`}
-          </span>
-        </div>
-      </div>
+      <SeparationProgressBanner
+        progress={progress}
+        isUpgrade={false}
+        onCancel={onCancel}
+      />
     );
   }
 
@@ -357,7 +388,7 @@ export function StemsPanel({
           <span className="text-[11px] font-mono text-[var(--text-muted)]">
             {stems.modelPrecision.toUpperCase()} · {stems.backend.toUpperCase()}
           </span>
-          {stems.scope === 'loop' && (
+          {stems.scope === 'loop' && !progress && (
             <button
               type="button"
               onClick={() => onSeparate('full')}
@@ -391,6 +422,21 @@ export function StemsPanel({
         </div>
       </div>
 
+      {/* Non-blocking upgrade banner while existing loop stems stay usable */}
+      {progress && (
+        <SeparationProgressBanner
+          progress={progress}
+          isUpgrade
+          onCancel={onCancel}
+        />
+      )}
+
+      {errorMessage && (
+        <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300">
+          {errorMessage}
+        </div>
+      )}
+
       {/* Horizontal 6-Stem Rows (Guitar first) */}
       <div className="space-y-1.5">
         {STEM_DISPLAY_ORDER.map((id) => {
@@ -419,11 +465,6 @@ export function StemsPanel({
                 <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
                   {desc.label}
                 </span>
-                {desc.highlight && (
-                  <span className="hidden sm:inline-block px-1.5 py-0.2 rounded text-[9px] font-bold uppercase tracking-wider bg-amber-500/20 text-amber-300">
-                    Lead
-                  </span>
-                )}
               </div>
 
               {/* M / S Controls (Multi-solo supported) */}
@@ -534,8 +575,9 @@ export function StemsPanel({
         <div className="flex items-center gap-2">
           <button
             type="button"
+            disabled={Boolean(progress)}
             onClick={onRemoveStems}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-rose-500/45 hover:text-rose-300 transition cursor-pointer"
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-rose-500/45 hover:text-rose-300 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
           >
             <Trash2 className="w-3 h-3" />
             <span>Remove Stems</span>

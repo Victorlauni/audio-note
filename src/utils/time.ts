@@ -15,6 +15,51 @@ export function formatTime(sec: number | null | undefined): string {
   return `${String(finalMins).padStart(2, '0')}:${String(wholeSecs).padStart(2, '0')}.${tenths}`;
 }
 
+/**
+ * Parses a timestamp string (`83.5`, `1:23`, `01:23.5`, `:45`, or `1:02:03.5`) into seconds.
+ * Returns null when the input cannot be parsed as a valid non-negative timestamp.
+ */
+export function parseTimestamp(input: string): number | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+
+  const parts = trimmed.split(':');
+  if (parts.length > 3) return null;
+
+  if (parts.length === 1) {
+    if (!/^\d+(?:\.\d+)?$/.test(parts[0])) return null;
+    const secs = Number(parts[0]);
+    return Number.isFinite(secs) && secs >= 0 ? secs : null;
+  }
+
+  const secPart = parts[parts.length - 1];
+  const minPart = parts[parts.length - 2];
+  const hourPart = parts.length === 3 ? parts[0] : '0';
+
+  if (!/^\d+(?:\.\d+)?$/.test(secPart)) return null;
+  if (minPart !== '' && !/^\d+$/.test(minPart)) return null;
+  if (parts.length === 3 && !/^\d+$/.test(hourPart)) return null;
+
+  const hours = Number(hourPart || '0');
+  const mins = Number(minPart || '0');
+  const secs = Number(secPart);
+
+  if (
+    !Number.isFinite(hours) ||
+    !Number.isFinite(mins) ||
+    !Number.isFinite(secs) ||
+    hours < 0 ||
+    mins < 0 ||
+    secs < 0 ||
+    secs >= 60 ||
+    (parts.length === 3 && mins >= 60)
+  ) {
+    return null;
+  }
+
+  return hours * 3600 + mins * 60 + secs;
+}
+
 export function clamp(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
