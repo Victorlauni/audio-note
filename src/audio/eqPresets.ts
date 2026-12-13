@@ -3,7 +3,7 @@ import { clamp } from '../utils/time';
 export const EQ_BAND_FREQS = [80, 250, 800, 2500, 8000] as const;
 export const EQ_BAND_LABELS = ['80 Hz', '250 Hz', '800 Hz', '2.5 kHz', '8 kHz'] as const;
 
-export type EqPresetId = 'flat' | 'guitar' | 'bass' | 'lead' | 'mudcut' | 'custom';
+export type EqPresetId = string;
 
 export type EqBands = [number, number, number, number, number];
 
@@ -18,7 +18,7 @@ export interface EqSettings {
 }
 
 export interface EqPresetDefinition {
-  id: Exclude<EqPresetId, 'custom'>;
+  id: 'flat' | 'guitar' | 'bass' | 'lead' | 'mudcut';
   label: string;
   settings: EqSettings;
 }
@@ -103,16 +103,14 @@ export function createDefaultEqSettings(): EqSettings {
   };
 }
 
-const VALID_PRESETS = new Set<EqPresetId>(['flat', 'guitar', 'bass', 'lead', 'mudcut', 'custom']);
-
 export function sanitizeEqSettings(raw: unknown): EqSettings {
   const def = createDefaultEqSettings();
   if (!raw || typeof raw !== 'object') return def;
   const obj = raw as Record<string, unknown>;
 
   const preset =
-    typeof obj.preset === 'string' && VALID_PRESETS.has(obj.preset as EqPresetId)
-      ? (obj.preset as EqPresetId)
+    typeof obj.preset === 'string' && obj.preset.trim().length > 0
+      ? obj.preset.trim()
       : 'custom';
 
   const hpfFreq =

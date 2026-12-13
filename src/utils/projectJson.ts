@@ -143,7 +143,7 @@ export function parseImportedProjectJson(rawText: string): ExportedProjectJson {
     title,
     audio,
     speed: clamp(speedRaw, 0.25, 1.5),
-    pitchSemitones: clamp(Math.round(pitchRaw), -6, 6),
+    pitchSemitones: clamp(Math.round(pitchRaw), -12, 12),
     eq: sanitizeEqSettings(obj.eq),
     loop: sanitizeLoop(obj.loop),
     memo: sanitizeMemo(obj.memo),

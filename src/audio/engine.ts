@@ -350,6 +350,10 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
         }
         const decodedPeaks = downsampleChannelData(channels, DEFAULT_BAR_COUNT);
 
+        SignalsmithStretch.moduleUrl = new URL(
+          './signalsmith-stretch-worklet.js',
+          document.baseURI,
+        ).href;
         const stretchPromise = SignalsmithStretch(graph.ctx, {
           numberOfInputs: 0,
           numberOfOutputs: 1,
@@ -398,6 +402,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
         if (err instanceof Error && err.message === 'Media load superseded.') {
           throw err;
         }
+        console.warn('[EarLab] WASM stretch init failed, falling back to native:', err);
         this.teardownStretchNode();
       }
     }
@@ -551,7 +556,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   }
 
   setPitchSemitones(semitones: number): void {
-    const nextPitch = clamp(Math.round(semitones), -6, 6);
+    const nextPitch = clamp(Math.round(semitones), -12, 12);
     if (this.stretchMode === 'wasm' && this.stretchNode) {
       const cur = this.getWasmPlayhead();
       this.pitchSemitones = nextPitch;

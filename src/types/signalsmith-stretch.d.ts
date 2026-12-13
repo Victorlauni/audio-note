@@ -36,8 +36,11 @@ declare module 'signalsmith-stretch' {
     }): Promise<void>;
   }
 
-  export default function SignalsmithStretch(
-    audioContext: AudioContext,
-    channelOptions?: AudioWorkletNodeOptions,
-  ): Promise<StretchNode>;
+  export interface SignalsmithStretchFactory {
+    (audioContext: AudioContext, channelOptions?: AudioWorkletNodeOptions): Promise<StretchNode>;
+    moduleUrl?: string;
+  }
+
+  const SignalsmithStretch: SignalsmithStretchFactory;
+  export default SignalsmithStretch;
 }

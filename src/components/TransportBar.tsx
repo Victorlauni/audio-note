@@ -186,14 +186,14 @@ export function TransportBar({
           className="flex items-center gap-1 pl-2 border-l border-[var(--border-subtle)]"
           title={
             stretchMode === 'wasm'
-              ? 'Transpose pitch (-6 to +6 semitones)'
+              ? 'Transpose pitch (-12 to +12 semitones)'
               : 'Pitch shift requires WASM stretch mode'
           }
         >
           <span className="text-xs text-[var(--text-muted)]">Pitch:</span>
           <button
             type="button"
-            disabled={pitchDisabled || pitchSemitones <= -6}
+            disabled={pitchDisabled || pitchSemitones <= -12}
             onClick={() => onSetPitch(pitchSemitones - 1)}
             className="p-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
             aria-label="Pitch down 1 semitone"
@@ -215,7 +215,7 @@ export function TransportBar({
           </button>
           <button
             type="button"
-            disabled={pitchDisabled || pitchSemitones >= 6}
+            disabled={pitchDisabled || pitchSemitones >= 12}
             onClick={() => onSetPitch(pitchSemitones + 1)}
             className="p-0.5 rounded bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-35 cursor-pointer"
             aria-label="Pitch up 1 semitone"
@@ -225,14 +225,18 @@ export function TransportBar({
         </div>
 
         <span
-          className="px-1.5 py-0.5 rounded text-xs bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--accent-pin)]"
+          className={`px-1.5 py-0.5 rounded text-xs bg-[var(--bg-card)] border border-[var(--border-subtle)] ${
+            stretchMode === 'wasm'
+              ? 'text-[var(--accent-pin)]'
+              : 'text-[var(--accent-loop)]'
+          }`}
           title={
             stretchMode === 'wasm'
-              ? 'Signalsmith Stretch WASM spectral time-stretcher active'
-              : 'Using native browser pitch-preserving playback'
+              ? 'Signalsmith Stretch WASM active — speed preserves pitch and semitone transpose is enabled'
+              : 'Using browser native playback; pitch shift unavailable for this file'
           }
         >
-          {stretchMode === 'wasm' ? 'WASM HQ' : 'Pitch Locked'}
+          {stretchMode === 'wasm' ? 'WASM HQ' : 'Native Fallback'}
         </span>
       </div>
     </div>

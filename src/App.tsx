@@ -43,7 +43,7 @@ import {
 function normalizeProjectRecord(proj: ProjectRecord): ProjectRecord {
   return {
     ...proj,
-    pitchSemitones: typeof proj.pitchSemitones === 'number' ? clamp(Math.round(proj.pitchSemitones), -6, 6) : 0,
+    pitchSemitones: typeof proj.pitchSemitones === 'number' ? clamp(Math.round(proj.pitchSemitones), -12, 12) : 0,
     eq: sanitizeEqSettings(proj.eq),
   };
 }
@@ -490,7 +490,7 @@ export default function App() {
 
   const handleSetPitch = useCallback(
     (semitones: number) => {
-      const clamped = clamp(Math.round(semitones), -6, 6);
+      const clamped = clamp(Math.round(semitones), -12, 12);
       engineRef.current?.setPitchSemitones(clamped);
       updateActiveProject((prev) => ({ ...prev, pitchSemitones: clamped }));
     },

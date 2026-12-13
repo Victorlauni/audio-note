@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
+import { computeCombinedEqCurve } from '../audio/eqMath';
 import { EQ_PRESETS, createDefaultEqSettings, sanitizeEqSettings } from '../audio/eqPresets';
 import { computeTimelineBars, downsampleChannelData } from '../audio/waveform';
+import {
+  createCustomTemplate,
+  deleteEqTemplate,
+  eqSettingsEqual,
+  getDefaultEqTemplates,
+  updateTemplateSettings,
+} from '../storage/eqTemplates';
 import { PROJECT_SCHEMA_VERSION, type ProjectRecord } from '../types/project';
 import { parseImportedProjectJson, serializeProjectForExport } from './projectJson';
 import { formatTime } from './time';
@@ -56,7 +64,7 @@ describe('downsampleChannelData and computeTimelineBars', () => {
       Number((0.1 + 0.9 * Math.abs(Math.sin(i * 0.37))).toFixed(3)),
     );
     const duration = 200;
-    const winDur = 40; // 5x zoom
+    const winDur = 40;
     const canvasWidthPx = 800;
 
     const viewA = computeTimelineBars(peaks, duration, 20.0, 20.0 + winDur, canvasWidthPx, 4);
@@ -76,14 +84,14 @@ describe('downsampleChannelData and computeTimelineBars', () => {
   });
 });
 
-describe('EQ presets and sanitization', () => {
-  it('sanitizes malformed or out-of-range EQ settings safely', () => {
+describe('EQ presets, RBJ curve math, and local templates', () => {
+  it('sanitizes malformed or out-of-range EQ settings safely while preserving custom preset ids', () => {
     const def = createDefaultEqSettings();
     expect(sanitizeEqSettings(null)).toEqual(def);
 
     const sanitized = sanitizeEqSettings({
       enabled: true,
-      preset: 'unknown-preset',
+      preset: 'tpl-my-strat',
       hpfEnabled: true,
       hpfFreq: 5,
       lpfEnabled: true,
@@ -92,7 +100,7 @@ describe('EQ presets and sanitization', () => {
     });
 
     expect(sanitized.enabled).toBe(true);
-    expect(sanitized.preset).toBe('custom');
+    expect(sanitized.preset).toBe('tpl-my-strat');
     expect(sanitized.hpfFreq).toBe(20);
     expect(sanitized.lpfFreq).toBe(20000);
     expect(sanitized.bands).toEqual([-12, 2.5, 0, 12, -3.5]);
@@ -103,6 +111,61 @@ describe('EQ presets and sanitization', () => {
     for (const preset of EQ_PRESETS) {
       expect(preset.settings.bands).toHaveLength(5);
     }
+  });
+
+  it('computes flat 0 dB when bypassed or flat, and attenuates/boosts accurately', () => {
+    const freqs = [30, 800, 15000];
+    const flatCurve = computeCombinedEqCurve(createDefaultEqSettings(), freqs);
+    expect(flatCurve).toEqual([0, 0, 0]);
+
+    const activeEq = {
+      enabled: true,
+      preset: 'custom',
+      hpfEnabled: true,
+      hpfFreq: 200,
+      lpfEnabled: true,
+      lpfFreq: 1500,
+      bands: [0, 0, 6, 0, 0] as [number, number, number, number, number],
+    };
+    const [lowDb, midDb, highDb] = computeCombinedEqCurve(activeEq, freqs);
+    expect(lowDb).toBeLessThan(-20);
+    expect(midDb).toBeGreaterThan(4.5);
+    expect(midDb).toBeLessThan(7);
+    expect(highDb).toBeLessThan(-20);
+
+    const bypassed = computeCombinedEqCurve({ ...activeEq, enabled: false }, freqs);
+    expect(bypassed).toEqual([0, 0, 0]);
+  });
+
+  it('creates, updates, compares, and deletes EQ templates while protecting flat', () => {
+    let list = getDefaultEqTemplates();
+    const custom = createCustomTemplate('Strat Neck', {
+      enabled: true,
+      preset: 'custom',
+      hpfEnabled: true,
+      hpfFreq: 140,
+      lpfEnabled: false,
+      lpfFreq: 12000,
+      bands: [-2, 0, 3, 2, 0],
+    });
+    list = [...list, custom];
+    expect(list.some((t) => t.name === 'Strat Neck' && !t.isBuiltIn)).toBe(true);
+
+    const modifiedSettings = {
+      ...custom.settings,
+      bands: [-2, 1.5, 4, 2, 0] as [number, number, number, number, number],
+    };
+    expect(eqSettingsEqual(custom.settings, modifiedSettings)).toBe(false);
+
+    list = updateTemplateSettings(list, custom.id, modifiedSettings);
+    const updated = list.find((t) => t.id === custom.id)!;
+    expect(eqSettingsEqual(updated.settings, modifiedSettings)).toBe(true);
+
+    // Deleting 'flat' is a no-op; deleting custom succeeds
+    const afterFlatAttempt = deleteEqTemplate(list, 'flat');
+    expect(afterFlatAttempt.some((t) => t.id === 'flat')).toBe(true);
+    const afterDeleteCustom = deleteEqTemplate(list, custom.id);
+    expect(afterDeleteCustom.some((t) => t.id === custom.id)).toBe(false);
   });
 });
 
@@ -125,7 +188,7 @@ describe('project JSON export and import', () => {
     peaks: [0.2, 0.5, 0.8],
     lastTime: 54.2,
     speed: 0.85,
-    pitchSemitones: -1,
+    pitchSemitones: -9,
     eq: {
       enabled: true,
       preset: 'guitar',
@@ -152,7 +215,7 @@ describe('project JSON export and import', () => {
     updatedAt: 1700000001000,
   };
 
-  it('round-trips exported project JSON including pitch and EQ and sorts labels', () => {
+  it('round-trips exported project JSON including -12..+12 pitch and EQ', () => {
     const exported = serializeProjectForExport(sampleProject);
     const raw = JSON.stringify(exported);
     const imported = parseImportedProjectJson(raw);
@@ -161,14 +224,14 @@ describe('project JSON export and import', () => {
     expect(imported.title).toBe(sampleProject.title);
     expect(imported.audio.fingerprint).toBe('abcdef123456');
     expect(imported.speed).toBe(0.85);
-    expect(imported.pitchSemitones).toBe(-1);
+    expect(imported.pitchSemitones).toBe(-9);
     expect(imported.eq).toEqual(sampleProject.eq);
     expect(imported.loop).toEqual({ a: 46, b: 68.5, enabled: true });
     expect(imported.memo).toEqual(sampleProject.memo);
     expect(imported.labels.map((l) => l.time)).toEqual([12.0, 48.5]);
   });
 
-  it('imports legacy v1 JSON without pitchSemitones or eq fields cleanly', () => {
+  it('clamps out-of-range pitchSemitones to [-12, 12] and handles legacy v1 JSON', () => {
     const legacyJson = JSON.stringify({
       schemaVersion: 1,
       title: 'Legacy Song.mp3',
@@ -182,6 +245,7 @@ describe('project JSON export and import', () => {
         fingerprint: 'abc123',
       },
       speed: 0.75,
+      pitchSemitones: 24,
       loop: { a: 10, b: 20, enabled: true },
       memo: { key: 'A', mode: 'Mixolydian', tuning: 'E A D G B E', capo: '0', bpm: '100', notes: '' },
       labels: [],
@@ -189,7 +253,7 @@ describe('project JSON export and import', () => {
     });
 
     const imported = parseImportedProjectJson(legacyJson);
-    expect(imported.pitchSemitones).toBe(0);
+    expect(imported.pitchSemitones).toBe(12);
     expect(imported.eq).toEqual(createDefaultEqSettings());
   });
 
