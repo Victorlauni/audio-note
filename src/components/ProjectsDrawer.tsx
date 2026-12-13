@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { ProjectRecord } from '../types/project';
 import { formatBytes } from '../utils/time';
 
@@ -12,7 +13,7 @@ interface ProjectsDrawerProps {
   onRequestClearAll: () => void;
 }
 
-export function ProjectsDrawer({
+export const ProjectsDrawer = memo(function ProjectsDrawer({
   isOpen,
   projects,
   activeProjectId,
@@ -122,4 +123,4 @@ export function ProjectsDrawer({
       </aside>
     </div>
   );
-}
+});

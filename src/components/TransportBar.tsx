@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { memo, useRef, useState, type FormEvent } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -37,7 +37,7 @@ interface TransportBarProps {
 
 const SPEED_PRESETS = [0.5, 0.75, 0.85, 1.0, 1.25];
 
-export function TransportBar({
+export const TransportBar = memo(function TransportBar({
   isPlaying,
   currentTime,
   duration,
@@ -366,4 +366,4 @@ export function TransportBar({
       </div>
     </div>
   );
-}
+});

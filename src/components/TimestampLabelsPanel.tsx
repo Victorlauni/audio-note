@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import type { TimestampLabel } from '../types/project';
 import { formatTime } from '../utils/time';
@@ -12,7 +12,7 @@ interface TimestampLabelsPanelProps {
   onSeek: (time: number) => void;
 }
 
-export function TimestampLabelsPanel({
+export const TimestampLabelsPanel = memo(function TimestampLabelsPanel({
   labels,
   currentTime,
   onAddLabel,
@@ -175,4 +175,4 @@ export function TimestampLabelsPanel({
       </div>
     </section>
   );
-}
+});

@@ -59,6 +59,7 @@ export interface AudioEngineInterface {
   getOriginalPcm(): { left: Float32Array; right: Float32Array; sampleRate: number } | null;
   setStemBuffers(stems: StoredProjectStems | null, mixer?: StemMixerState): Promise<void>;
   applyStemMixer(mixer: StemMixerState): Promise<void>;
+  subscribeTime(listener: (time: number) => void): () => void;
   destroy(): void;
 }
 
@@ -95,11 +96,31 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   private stemSwapSeq = 0;
 
   private rafId: number | null = null;
+  private lastUiTimeEmit = 0;
+  private timeListeners = new Set<(time: number) => void>();
   private callbacks: AudioEngineCallbacks;
   private boundCleanup: (() => void) | null = null;
 
   constructor(callbacks: AudioEngineCallbacks = {}) {
     this.callbacks = callbacks;
+  }
+
+  subscribeTime(listener: (time: number) => void): () => void {
+    this.timeListeners.add(listener);
+    return () => {
+      this.timeListeners.delete(listener);
+    };
+  }
+
+  private emitTime(time: number, forceUi = false): void {
+    for (const listener of this.timeListeners) {
+      listener(time);
+    }
+    const now = performance.now();
+    if (forceUi || now - this.lastUiTimeEmit >= 80) {
+      this.lastUiTimeEmit = now;
+      this.callbacks.onTimeUpdate?.(time);
+    }
   }
 
   attachMediaElement(element: HTMLVideoElement | null): void {
@@ -247,7 +268,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
         return;
       }
       this.enforceNativeLoop();
-      this.callbacks.onTimeUpdate?.(media.currentTime || 0);
+      this.emitTime(media.currentTime || 0, false);
       this.rafId = requestAnimationFrame(step);
     };
     this.rafId = requestAnimationFrame(step);
@@ -270,7 +291,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
         if (this.mediaEl) this.mediaEl.pause();
         this.stopMonitor();
         this.callbacks.onPlayStateChange?.(false);
-        this.callbacks.onTimeUpdate?.(this.wasmDuration);
+        this.emitTime(this.wasmDuration, true);
         this.callbacks.onEnded?.();
         return;
       }
@@ -283,7 +304,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
         }
       }
 
-      this.callbacks.onTimeUpdate?.(t);
+      this.emitTime(t, false);
       this.rafId = requestAnimationFrame(step);
     };
     this.rafId = requestAnimationFrame(step);
@@ -524,11 +545,14 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
       this.mediaEl?.pause();
       this.stopMonitor();
       this.callbacks.onPlayStateChange?.(false);
-      this.callbacks.onTimeUpdate?.(nowT);
+      this.emitTime(nowT, true);
       return;
     }
 
     this.mediaEl?.pause();
+    if (this.mediaEl) {
+      this.emitTime(this.mediaEl.currentTime || 0, true);
+    }
   }
 
   async togglePlay(): Promise<void> {
@@ -560,12 +584,12 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
       if (this.hasVideo()) {
         this.mediaEl.currentTime = clamped;
       }
-      this.callbacks.onTimeUpdate?.(clamped);
+      this.emitTime(clamped, true);
       return;
     }
 
     this.mediaEl.currentTime = clamped;
-    this.callbacks.onTimeUpdate?.(clamped);
+    this.emitTime(clamped, true);
   }
 
   setPlaybackRate(rate: number): void {

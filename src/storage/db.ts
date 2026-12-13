@@ -3,11 +3,13 @@ import type { ProjectRecord } from '../types/project';
 import { STEM_DISPLAY_ORDER, type StoredProjectStems } from '../types/stems';
 
 const DB_NAME = 'earlab-db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const PROJECTS_STORE = 'projects';
 const MEDIA_STORE = 'media';
 const STEMS_STORE = 'stems';
 const ANALYSIS_STORE = 'analysis';
+const MEDIA_SIZE_INDEX = 'size';
+const STEMS_BYTES_INDEX = 'byteSize';
 
 interface StoredMediaRecord {
   id: string;
@@ -19,27 +21,55 @@ interface StoredStemsRecord extends StoredProjectStems {
   byteSize?: number;
 }
 
+let dbPromise: Promise<IDBDatabase> | null = null;
+
 function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+
+  dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
+      const upgradeTx = req.transaction;
       if (!db.objectStoreNames.contains(PROJECTS_STORE)) {
         db.createObjectStore(PROJECTS_STORE, { keyPath: 'id' });
       }
-      if (!db.objectStoreNames.contains(MEDIA_STORE)) {
-        db.createObjectStore(MEDIA_STORE, { keyPath: 'id' });
+      const mediaStore = db.objectStoreNames.contains(MEDIA_STORE)
+        ? upgradeTx?.objectStore(MEDIA_STORE)
+        : db.createObjectStore(MEDIA_STORE, { keyPath: 'id' });
+      if (mediaStore && !mediaStore.indexNames.contains(MEDIA_SIZE_INDEX)) {
+        mediaStore.createIndex(MEDIA_SIZE_INDEX, MEDIA_SIZE_INDEX, { unique: false });
       }
-      if (!db.objectStoreNames.contains(STEMS_STORE)) {
-        db.createObjectStore(STEMS_STORE, { keyPath: 'projectId' });
+
+      const stemsStore = db.objectStoreNames.contains(STEMS_STORE)
+        ? upgradeTx?.objectStore(STEMS_STORE)
+        : db.createObjectStore(STEMS_STORE, { keyPath: 'projectId' });
+      if (stemsStore && !stemsStore.indexNames.contains(STEMS_BYTES_INDEX)) {
+        stemsStore.createIndex(STEMS_BYTES_INDEX, STEMS_BYTES_INDEX, { unique: false });
       }
+
       if (!db.objectStoreNames.contains(ANALYSIS_STORE)) {
         db.createObjectStore(ANALYSIS_STORE, { keyPath: 'projectId' });
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error ?? new Error('Failed to open IndexedDB.'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        dbPromise = null;
+        db.close();
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error ?? new Error('Failed to open IndexedDB.'));
+    };
   });
+
+  return dbPromise;
 }
 
 function runTx<T>(
@@ -55,20 +85,16 @@ function runTx<T>(
         try {
           resultRequest = executor(tx);
         } catch (err) {
-          db.close();
           reject(err);
           return;
         }
         tx.oncomplete = () => {
-          db.close();
           resolve((resultRequest ? resultRequest.result : undefined) as T);
         };
         tx.onerror = () => {
-          db.close();
           reject(tx.error ?? new Error('IndexedDB transaction failed.'));
         };
         tx.onabort = () => {
-          db.close();
           reject(tx.error ?? new Error('IndexedDB transaction aborted.'));
         };
       }),
@@ -196,19 +222,38 @@ export async function clearAllData(): Promise<void> {
   );
 }
 
+async function sumNumericIndexKeys(
+  storeName: string,
+  indexName: string,
+): Promise<number> {
+  const db = await openDatabase();
+  return new Promise<number>((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    if (!store.indexNames.contains(indexName)) {
+      resolve(0);
+      return;
+    }
+    const req = store.index(indexName).openKeyCursor();
+    let total = 0;
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (cursor) {
+        const val = Number(cursor.key);
+        if (Number.isFinite(val)) total += val;
+        cursor.continue();
+      }
+    };
+    tx.oncomplete = () => resolve(total);
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB index sum failed.'));
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted.'));
+  });
+}
+
 export async function getTotalMediaBytes(): Promise<number> {
-  const rows = await runTx<StoredMediaRecord[]>(MEDIA_STORE, 'readonly', (tx) =>
-    tx.objectStore(MEDIA_STORE).getAll(),
-  );
-  return (rows ?? []).reduce((sum, item) => sum + (item.size || item.blob?.size || 0), 0);
+  return sumNumericIndexKeys(MEDIA_STORE, MEDIA_SIZE_INDEX);
 }
 
 export async function getTotalStemBytes(): Promise<number> {
-  const rows = await runTx<StoredStemsRecord[]>(STEMS_STORE, 'readonly', (tx) =>
-    tx.objectStore(STEMS_STORE).getAll(),
-  );
-  return (rows ?? []).reduce(
-    (sum, item) => sum + (item.byteSize ?? computeStemRecordBytes(item)),
-    0,
-  );
+  return sumNumericIndexKeys(STEMS_STORE, STEMS_BYTES_INDEX);
 }

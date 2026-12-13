@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { SongMemo } from '../types/project';
 
 interface GlobalMemoPanelProps {
@@ -5,7 +6,7 @@ interface GlobalMemoPanelProps {
   onChange: (nextMemo: SongMemo) => void;
 }
 
-export function GlobalMemoPanel({ memo, onChange }: GlobalMemoPanelProps) {
+export const GlobalMemoPanel = memo(function GlobalMemoPanel({ memo, onChange }: GlobalMemoPanelProps) {
   const updateField = (field: keyof SongMemo, value: string) => {
     onChange({ ...memo, [field]: value });
   };
@@ -86,4 +87,4 @@ export function GlobalMemoPanel({ memo, onChange }: GlobalMemoPanelProps) {
       </label>
     </section>
   );
-}
+});

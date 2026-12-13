@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { memo, useRef, useState } from 'react';
 import { Upload, X } from 'lucide-react';
 import { formatBytes } from '../utils/time';
 
@@ -30,7 +30,7 @@ const SHORTCUTS: Array<[string, string]> = [
   ['Esc', 'Close modals / drawer'],
 ];
 
-export function Modals({
+export const Modals = memo(function Modals({
   modal,
   onClose,
   onFileSelected,
@@ -262,4 +262,4 @@ export function Modals({
       </div>
     </div>
   );
-}
+});

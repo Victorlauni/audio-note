@@ -156,6 +156,8 @@ export default function App() {
   const [hasMediaBlob, setHasMediaBlob] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const currentTimeRef = useRef<number>(0);
+  currentTimeRef.current = currentTime;
   const [duration, setDuration] = useState(0);
   const [hasVideo, setHasVideo] = useState(false);
   const [showVideo, setShowVideo] = useState(false);
@@ -255,18 +257,14 @@ export default function App() {
     }
   }, []);
 
-  const persistNow = useCallback(
-    async (record: ProjectRecord) => {
-      try {
-        await saveProject(record);
-        setSaveStatus('saved');
-        await refreshStorageStats();
-      } catch {
-        setSaveStatus('error');
-      }
-    },
-    [refreshStorageStats],
-  );
+  const persistNow = useCallback(async (record: ProjectRecord) => {
+    try {
+      await saveProject(record);
+      setSaveStatus('saved');
+    } catch {
+      setSaveStatus('error');
+    }
+  }, []);
 
   const scheduleAutosave = useCallback(
     (record: ProjectRecord) => {
@@ -405,7 +403,7 @@ export default function App() {
       onTimeUpdate: (time) => {
         setCurrentTime(time);
         const now = performance.now();
-        if (now - lastTimePersistRef.current > 2000 && activeProjectRef.current) {
+        if (now - lastTimePersistRef.current > 15000 && activeProjectRef.current) {
           lastTimePersistRef.current = now;
           const updated: ProjectRecord = {
             ...activeProjectRef.current,
@@ -469,8 +467,23 @@ export default function App() {
       }
     })();
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden' && activeProjectRef.current && engineRef.current) {
+        const t = engineRef.current.getCurrentTime();
+        const updated: ProjectRecord = {
+          ...activeProjectRef.current,
+          lastTime: Number(t.toFixed(2)),
+          updatedAt: Date.now(),
+        };
+        activeProjectRef.current = updated;
+        void saveProject(updated);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
       if (mixerThrottleRef.current) window.clearTimeout(mixerThrottleRef.current);
       stemsRunner.dispose();
@@ -650,10 +663,10 @@ export default function App() {
   const handleNudge = useCallback(
     (delta: number) => {
       if (!hasMediaBlob) return;
-      const cur = engineRef.current?.getCurrentTime() ?? currentTime;
+      const cur = engineRef.current?.getCurrentTime() ?? currentTimeRef.current;
       handleSeek(cur + delta);
     },
-    [currentTime, handleSeek, hasMediaBlob],
+    [handleSeek, hasMediaBlob],
   );
 
   const updateLoop = useCallback(
@@ -667,24 +680,26 @@ export default function App() {
   const handleSetA = useCallback(() => {
     const proj = activeProjectRef.current;
     if (!proj || !hasMediaBlob) return;
-    const t = Number(currentTime.toFixed(2));
+    const rawTime = engineRef.current?.getCurrentTime() ?? currentTimeRef.current;
+    const t = Number(rawTime.toFixed(2));
     let nextB = proj.loop.b;
     if (nextB !== null && nextB <= t) {
       nextB = duration > 0 ? Math.min(duration, t + 4) : t + 4;
     }
     updateLoop({ ...proj.loop, a: t, b: nextB });
-  }, [currentTime, duration, hasMediaBlob, updateLoop]);
+  }, [duration, hasMediaBlob, updateLoop]);
 
   const handleSetB = useCallback(() => {
     const proj = activeProjectRef.current;
     if (!proj || !hasMediaBlob) return;
-    const t = Number(currentTime.toFixed(2));
+    const rawTime = engineRef.current?.getCurrentTime() ?? currentTimeRef.current;
+    const t = Number(rawTime.toFixed(2));
     let nextA = proj.loop.a;
     if (nextA === null || nextA >= t) {
       nextA = Math.max(0, t - 4);
     }
     updateLoop({ a: nextA, b: t, enabled: t > nextA });
-  }, [currentTime, hasMediaBlob, updateLoop]);
+  }, [hasMediaBlob, updateLoop]);
 
   const handleToggleLoop = useCallback(() => {
     const proj = activeProjectRef.current;
@@ -1392,7 +1407,8 @@ export default function App() {
         handleSetSpeed(activeProjectRef.current.speed + 0.05);
       } else if (e.key.toLowerCase() === 'm') {
         e.preventDefault();
-        const t = Number(currentTime.toFixed(1));
+        const rawTime = engineRef.current?.getCurrentTime() ?? currentTimeRef.current;
+        const t = Number(rawTime.toFixed(1));
         handleAddLabel(t, `Mark @ ${formatTime(t)}`);
         showToast(`Marked @ ${formatTime(t)}`);
       }
@@ -1401,7 +1417,6 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
-    currentTime,
     handleAddLabel,
     handleNudge,
     handleSetA,
@@ -1413,6 +1428,61 @@ export default function App() {
     modal,
     showToast,
   ]);
+
+  // Stable UI callbacks to preserve React.memo across playback updates
+  const subscribeEngineTime = useCallback(
+    (listener: (time: number) => void) =>
+      engineRef.current?.subscribeTime(listener) ?? (() => {}),
+    [],
+  );
+  const handleToggleEq = useCallback(() => setIsEqOpen((v) => !v), []);
+  const handleToggleStems = useCallback(() => setIsStemsOpen((v) => !v), []);
+  const handleToggleAnalysis = useCallback(() => setIsAnalysisOpen((v) => !v), []);
+  const handleToggleBeatGrid = useCallback(() => setShowBeatGrid((v) => !v), []);
+  const handleToggleChordLane = useCallback(() => setShowChordLane((v) => !v), []);
+  const handleStartReanalyze = useCallback(() => setIsReanalyzing(true), []);
+  const handleCancelReanalyze = useCallback(() => setIsReanalyzing(false), []);
+  const handleRunAnalysisClick = useCallback(() => void handleRunAnalysis(), [handleRunAnalysis]);
+  const handleClearAnalysisClick = useCallback(
+    () => void handleClearAnalysis(),
+    [handleClearAnalysis],
+  );
+  const handleClearAnalysisModelsClick = useCallback(
+    () => void handleClearAnalysisModels(),
+    [handleClearAnalysisModels],
+  );
+  const handleSeparateStemsClick = useCallback(
+    (scope: StemScope) => void handleSeparateStems(scope),
+    [handleSeparateStems],
+  );
+  const handleRemoveProjectStemsClick = useCallback(
+    () => void handleRemoveProjectStems(),
+    [handleRemoveProjectStems],
+  );
+  const handleClearOpfsModelsClick = useCallback(
+    () => void handleClearOpfsModels(),
+    [handleClearOpfsModels],
+  );
+  const handleOpenProjects = useCallback(() => setIsDrawerOpen(true), []);
+  const handleOpenLoadMedia = useCallback(() => setModal({ type: 'loadMedia' }), []);
+  const handleTriggerImportJson = useCallback(() => jsonInputRef.current?.click(), []);
+  const handleRequestReset = useCallback(() => {
+    const proj = activeProjectRef.current;
+    if (proj) setModal({ type: 'reset', projectTitle: proj.title });
+  }, []);
+  const handleRequestRemove = useCallback(() => {
+    const proj = activeProjectRef.current;
+    if (proj) {
+      setPendingRemoveId(proj.id);
+      setModal({
+        type: 'remove',
+        projectTitle: proj.title,
+        fileSize: proj.audio.fileSize,
+      });
+    }
+  }, []);
+  const handleOpenShortcuts = useCallback(() => setModal({ type: 'shortcuts' }), []);
+  const handleToggleVideo = useCallback(() => setShowVideo((v) => !v), []);
 
   // Global Window Drag & Drop for Audio / Video Files
   useEffect(() => {
@@ -1468,27 +1538,14 @@ export default function App() {
           saveStatus={saveStatus}
           showVideo={showVideo}
           hasVideo={hasVideo && hasMediaBlob}
-          onOpenProjects={() => setIsDrawerOpen(true)}
-          onOpenLoadMedia={() => setModal({ type: 'loadMedia' })}
+          onOpenProjects={handleOpenProjects}
+          onOpenLoadMedia={handleOpenLoadMedia}
           onExportJson={handleExportJson}
-          onTriggerImportJson={() => jsonInputRef.current?.click()}
-          onRequestReset={() => {
-            if (activeProject) {
-              setModal({ type: 'reset', projectTitle: activeProject.title });
-            }
-          }}
-          onRequestRemove={() => {
-            if (activeProject) {
-              setPendingRemoveId(activeProject.id);
-              setModal({
-                type: 'remove',
-                projectTitle: activeProject.title,
-                fileSize: activeProject.audio.fileSize,
-              });
-            }
-          }}
-          onOpenShortcuts={() => setModal({ type: 'shortcuts' })}
-          onToggleVideo={() => setShowVideo((v) => !v)}
+          onTriggerImportJson={handleTriggerImportJson}
+          onRequestReset={handleRequestReset}
+          onRequestRemove={handleRequestRemove}
+          onOpenShortcuts={handleOpenShortcuts}
+          onToggleVideo={handleToggleVideo}
         />
 
         {/* Hidden JSON import input */}
@@ -1665,16 +1722,17 @@ export default function App() {
                 showBeatGrid={showBeatGrid}
                 showChordLane={showChordLane}
                 disabled={!hasMediaBlob}
-                onToggleEq={() => setIsEqOpen((v) => !v)}
-                onToggleStems={() => setIsStemsOpen((v) => !v)}
-                onToggleAnalysis={() => setIsAnalysisOpen((v) => !v)}
+                onToggleEq={handleToggleEq}
+                onToggleStems={handleToggleStems}
+                onToggleAnalysis={handleToggleAnalysis}
                 onChangeWaveformSource={setWaveformSource}
                 onChangeChordDisplay={setChordDisplay}
-                onToggleBeatGrid={() => setShowBeatGrid((v) => !v)}
-                onToggleChordLane={() => setShowChordLane((v) => !v)}
+                onToggleBeatGrid={handleToggleBeatGrid}
+                onToggleChordLane={handleToggleChordLane}
                 onUpdateChordSegment={handleUpdateChordSegment}
                 onFillKeyBpmToMemo={handleFillKeyBpmToMemo}
                 onCopyChordsToLabels={handleCopyChordsToLabels}
+                subscribeTime={subscribeEngineTime}
                 onSeek={handleSeek}
                 onUpdateLoop={updateLoop}
               />
@@ -1715,12 +1773,12 @@ export default function App() {
                   onChangeMode={setAnalysisMode}
                   onChangeSource={setAnalysisSource}
                   onChangeSnap={handleChangeAnalysisSnap}
-                  onAnalyze={() => void handleRunAnalysis()}
+                  onAnalyze={handleRunAnalysisClick}
                   onCancel={handleCancelAnalysis}
-                  onStartReanalyze={() => setIsReanalyzing(true)}
-                  onCancelReanalyze={() => setIsReanalyzing(false)}
-                  onClearAnalysis={() => void handleClearAnalysis()}
-                  onClearAnalysisModels={() => void handleClearAnalysisModels()}
+                  onStartReanalyze={handleStartReanalyze}
+                  onCancelReanalyze={handleCancelReanalyze}
+                  onClearAnalysis={handleClearAnalysisClick}
+                  onClearAnalysisModels={handleClearAnalysisModelsClick}
                 />
               )}
 
@@ -1738,12 +1796,12 @@ export default function App() {
                   loop={activeProject.loop}
                   isWasmAudioReady={stretchMode === 'wasm' && hasMediaBlob}
                   onChangePrecision={handleChangeStemPrecision}
-                  onSeparate={(scope) => void handleSeparateStems(scope)}
+                  onSeparate={handleSeparateStemsClick}
                   onCancel={handleCancelStems}
                   onChangeMixer={handleStemMixerChange}
                   onExportStem={handleExportStemWav}
-                  onRemoveStems={() => void handleRemoveProjectStems()}
-                  onClearOpfsModel={() => void handleClearOpfsModels()}
+                  onRemoveStems={handleRemoveProjectStemsClick}
+                  onClearOpfsModel={handleClearOpfsModelsClick}
                 />
               )}
 

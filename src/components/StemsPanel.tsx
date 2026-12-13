@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   Cpu,
   Download,
@@ -131,7 +132,43 @@ function SeparationProgressBanner({
   );
 }
 
-export function StemsPanel({
+const SparklineBars = memo(function SparklineBars({
+  bars,
+  color,
+  isAudible,
+}: {
+  bars: number[];
+  color: string;
+  isAudible: boolean;
+}) {
+  return (
+    <svg
+      viewBox="0 0 128 24"
+      preserveAspectRatio="none"
+      className="w-full h-5"
+      aria-hidden="true"
+    >
+      {bars.map((val, idx) => {
+        const barH = Math.max(2, val * 20);
+        const x = idx * 2;
+        return (
+          <rect
+            key={idx}
+            x={x}
+            y={(24 - barH) / 2}
+            width={1.4}
+            height={barH}
+            rx={0.5}
+            fill={isAudible ? color : '#475569'}
+            fillOpacity={isAudible ? 0.85 : 0.4}
+          />
+        );
+      })}
+    </svg>
+  );
+});
+
+export const StemsPanel = memo(function StemsPanel({
   stems,
   mixer,
   precision,
@@ -497,41 +534,15 @@ export function StemsPanel({
                 </button>
               </div>
 
-              {/* Mini Activity Sparkline */}
-              <div className="h-6 w-full rounded bg-[var(--bg-app)] border border-[var(--border-subtle)]/70 px-1 flex items-center overflow-hidden">
-                <svg
-                  viewBox="0 0 128 24"
-                  preserveAspectRatio="none"
-                  className="w-full h-5"
-                  aria-hidden="true"
-                >
-                  {sparkBars.map((val, idx) => {
-                    const barH = Math.max(2, val * 20);
-                    const x = idx * 2;
-                    return (
-                      <rect
-                        key={idx}
-                        x={x}
-                        y={(24 - barH) / 2}
-                        width={1.4}
-                        height={barH}
-                        rx={0.5}
-                        fill={isAudible ? desc.color : '#475569'}
-                        fillOpacity={isAudible ? 0.85 : 0.4}
-                      />
-                    );
-                  })}
-                  {playheadFraction !== null && (
-                    <line
-                      x1={playheadFraction * 128}
-                      x2={playheadFraction * 128}
-                      y1={0}
-                      y2={24}
-                      stroke="#f8fafc"
-                      strokeWidth={1.5}
-                    />
-                  )}
-                </svg>
+              {/* Mini Activity Sparkline (static SVG memoized + CSS overlay playhead) */}
+              <div className="relative h-6 w-full rounded bg-[var(--bg-app)] border border-[var(--border-subtle)]/70 px-1 flex items-center overflow-hidden">
+                <SparklineBars bars={sparkBars} color={desc.color} isAudible={isAudible} />
+                {playheadFraction !== null && (
+                  <div
+                    className="pointer-events-none absolute top-0.5 bottom-0.5 w-0.5 bg-slate-50"
+                    style={{ left: `${playheadFraction * 100}%` }}
+                  />
+                )}
               </div>
 
               {/* Volume Slider (0% - 150%) */}
@@ -596,4 +607,4 @@ export function StemsPanel({
       </div>
     </div>
   );
-}
+});

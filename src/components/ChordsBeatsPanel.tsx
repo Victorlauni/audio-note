@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   Activity,
   CheckCircle2,
@@ -57,7 +58,7 @@ const PROGRESS_PHASES: Array<{
   { key: 'crosscheck', label: '4. Cross-Check' },
 ];
 
-export function ChordsBeatsPanel({
+export const ChordsBeatsPanel = memo(function ChordsBeatsPanel({
   analysis,
   mode,
   source,
@@ -451,4 +452,4 @@ export function ChordsBeatsPanel({
       </div>
     </div>
   );
-}
+});

@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   Download,
   FolderOpen,
@@ -30,7 +31,7 @@ interface HeaderProps {
   onToggleVideo: () => void;
 }
 
-export function Header({
+export const Header = memo(function Header({
   activeProject,
   projectCount,
   saveStatus,
@@ -199,4 +200,4 @@ export function Header({
       )}
     </header>
   );
-}
+});

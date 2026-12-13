@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BookmarkPlus, Check, Plus, Power, RotateCcw, Save, Trash2, X } from 'lucide-react';
 import {
   EQ_MAX_DB,
@@ -86,7 +86,7 @@ function selectionMatches(a: NodeSelection | null, b: NodeSelection): boolean {
   return a.kind === 'band' && b.kind === 'band' ? a.id === b.id : true;
 }
 
-export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
+export const EqFilterPanel = memo(function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragTargetRef = useRef<NodeSelection | null>(null);
   const hoveredTargetRef = useRef<NodeSelection | null>(null);
@@ -1171,4 +1171,4 @@ export function EqFilterPanel({ eq, onChange }: EqFilterPanelProps) {
       )}
     </div>
   );
-}
+});

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Crosshair,
   Minus,
@@ -8,10 +8,12 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { computeTimelineBars } from '../audio/waveform';
+import { computeTimelineBars, type TimelineBar } from '../audio/waveform';
 import {
   formatChordDisplay,
+  type BeatEvent,
   type ChordDisplayMode,
+  type ChordSegment,
   type StoredProjectAnalysis,
 } from '../types/analysis';
 import type { LoopRegion, TimestampLabel } from '../types/project';
@@ -52,6 +54,7 @@ interface WaveformCanvasProps {
   onUpdateChordSegment?: (segmentId: string, nextLabel: string) => void;
   onFillKeyBpmToMemo?: () => void;
   onCopyChordsToLabels?: () => void;
+  subscribeTime?: (listener: (time: number) => void) => () => void;
   onSeek: (time: number) => void;
   onUpdateLoop: (nextLoop: LoopRegion) => void;
 }
@@ -59,6 +62,41 @@ interface WaveformCanvasProps {
 const MAX_ZOOM = 16;
 const RULER_HEIGHT = 26;
 const MIN_LOOP_GAP = 0.25;
+
+function findChordIndexAtTime(chords: ChordSegment[], t: number): number {
+  let lo = 0;
+  let hi = chords.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const seg = chords[mid];
+    if (t < seg.start) {
+      hi = mid - 1;
+    } else if (t >= seg.end) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
+function findBeatInBarAtTime(beats: BeatEvent[], t: number): number {
+  if (beats.length === 0) return 1;
+  const target = t + 0.04;
+  let lo = 0;
+  let hi = beats.length - 1;
+  let bestIdx = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (beats[mid].time <= target) {
+      bestIdx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return beats[bestIdx]?.beatInBar ?? 1;
+}
 
 function zoomToSlider(zoom: number): number {
   return clamp((Math.log(clamp(zoom, 1, MAX_ZOOM)) / Math.log(MAX_ZOOM)) * 100, 0, 100);
@@ -68,7 +106,7 @@ function sliderToZoom(val: number): number {
   return Math.pow(MAX_ZOOM, clamp(val, 0, 100) / 100);
 }
 
-export function WaveformCanvas({
+export const WaveformCanvas = memo(function WaveformCanvas({
   peaks,
   duration,
   currentTime,
@@ -102,11 +140,39 @@ export function WaveformCanvas({
   onUpdateChordSegment,
   onFillKeyBpmToMemo,
   onCopyChordsToLabels,
+  subscribeTime,
   onSeek,
   onUpdateLoop,
 }: WaveformCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragModeRef = useRef<'a' | 'b' | 'scrub' | null>(null);
+  const liveTimeRef = useRef<number>(currentTime);
+  liveTimeRef.current = currentTime;
+
+  const sizeRef = useRef<{ width: number; height: number; dpr: number }>({
+    width: 0,
+    height: 0,
+    dpr: 1,
+  });
+  const themeRef = useRef({
+    bgApp: '#0b0f17',
+    bgCard: '#131a26',
+    borderSubtle: '#243044',
+    textPrimary: '#f1f5f9',
+    textMuted: '#94a3b8',
+    accentPrimary: '#38bdf8',
+    accentLoop: '#f59e0b',
+    accentPin: '#34d399',
+  });
+  const barsCacheRef = useRef<{
+    peaks: number[];
+    safeDur: number;
+    start: number;
+    end: number;
+    width: number;
+    bars: TimelineBar[];
+    barWidthPx: number;
+  } | null>(null);
 
   const [zoom, setZoom] = useState<number>(1);
   const [viewStart, setViewStart] = useState<number>(0);
@@ -114,6 +180,28 @@ export function WaveformCanvas({
   const [tooltip, setTooltip] = useState<{ x: number; text: string } | null>(null);
   const [inspectingChordId, setInspectingChordId] = useState<string | null>(null);
   const [customChordInput, setCustomChordInput] = useState<string>('');
+
+  const reviewCount = useMemo(
+    () => (analysis ? analysis.chords.filter((c) => !c.agree).length : 0),
+    [analysis],
+  );
+
+  // Cache CSS theme variables once on mount (never read getComputedStyle in 60fps draw loop)
+  useEffect(() => {
+    const styles = getComputedStyle(document.documentElement);
+    const readVar = (name: string, fallback: string) =>
+      styles.getPropertyValue(name).trim() || fallback;
+    themeRef.current = {
+      bgApp: readVar('--bg-app', '#0b0f17'),
+      bgCard: readVar('--bg-card', '#131a26'),
+      borderSubtle: readVar('--border-subtle', '#243044'),
+      textPrimary: readVar('--text-primary', '#f1f5f9'),
+      textMuted: readVar('--text-muted', '#94a3b8'),
+      accentPrimary: readVar('--accent-primary', '#38bdf8'),
+      accentLoop: readVar('--accent-loop', '#f59e0b'),
+      accentPin: readVar('--accent-pin', '#34d399'),
+    };
+  }, []);
 
   const inspectingChord = useMemo(
     () =>
@@ -171,35 +259,53 @@ export function WaveformCanvas({
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return;
 
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(rect.width * dpr);
-    canvas.height = Math.round(rect.height * dpr);
+    let { width: w, height: h, dpr } = sizeRef.current;
+    if (w === 0 || h === 0) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+      w = rect.width;
+      h = rect.height;
+      dpr = window.devicePixelRatio || 1;
+      sizeRef.current = { width: w, height: h, dpr };
+    }
+
+    const targetWidth = Math.round(w * dpr);
+    const targetHeight = Math.round(h * dpr);
+    if (canvas.width !== targetWidth || canvas.height !== targetHeight) {
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+    }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    ctx.scale(dpr, dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    const styles = getComputedStyle(document.documentElement);
-    const readVar = (name: string, fallback: string) =>
-      styles.getPropertyValue(name).trim() || fallback;
+    const {
+      bgApp,
+      bgCard,
+      borderSubtle,
+      textPrimary,
+      textMuted,
+      accentPrimary,
+      accentLoop,
+      accentPin,
+    } = themeRef.current;
 
-    const bgApp = readVar('--bg-app', '#0b0f17');
-    const bgCard = readVar('--bg-card', '#131a26');
-    const borderSubtle = readVar('--border-subtle', '#243044');
-    const textPrimary = readVar('--text-primary', '#f1f5f9');
-    const textMuted = readVar('--text-muted', '#94a3b8');
-    const accentPrimary = readVar('--accent-primary', '#38bdf8');
-    const accentLoop = readVar('--accent-loop', '#f59e0b');
-    const accentPin = readVar('--accent-pin', '#34d399');
+    const activeTime = liveTimeRef.current;
+    const safeDur = Math.max(duration, 0.1);
+    const winDur = safeDur / zoom;
+    const maxStart = Math.max(0, safeDur - winDur);
+    const start =
+      zoom <= 1.001
+        ? 0
+        : followPlayhead && duration > 0
+          ? clamp(activeTime - winDur / 2, 0, maxStart)
+          : clamp(viewStart, 0, maxStart);
+    const end = start + winDur;
 
-    const w = rect.width;
-    const h = rect.height;
     const waveTop = RULER_HEIGHT + 6;
     const waveH = h - waveTop - 10;
-    const { start, end, winDur, safeDur } = windowRange;
     const timeToX = (t: number) => ((t - start) / winDur) * w;
 
     // Background
@@ -294,9 +400,36 @@ export function WaveformCanvas({
       }
     }
 
-    // Timeline-Anchored Waveform Bars (zero shimmer when panning)
+    // Timeline-Anchored Waveform Bars (zero shimmer + cached when window unchanged)
     const sourcePeaks = peaks.length > 0 ? peaks : [0.2];
-    const { bars, barWidthPx } = computeTimelineBars(sourcePeaks, safeDur, start, end, w, 4);
+    const cache = barsCacheRef.current;
+    let bars: TimelineBar[];
+    let barWidthPx: number;
+    if (
+      cache &&
+      cache.peaks === sourcePeaks &&
+      cache.safeDur === safeDur &&
+      Math.abs(cache.start - start) < 1e-4 &&
+      Math.abs(cache.end - end) < 1e-4 &&
+      cache.width === w
+    ) {
+      bars = cache.bars;
+      barWidthPx = cache.barWidthPx;
+    } else {
+      const computed = computeTimelineBars(sourcePeaks, safeDur, start, end, w, 4);
+      bars = computed.bars;
+      barWidthPx = computed.barWidthPx;
+      barsCacheRef.current = {
+        peaks: sourcePeaks,
+        safeDur,
+        start,
+        end,
+        width: w,
+        bars,
+        barWidthPx,
+      };
+    }
+
     const centerY = waveTop + waveH / 2;
     const playedBarColor =
       waveformSource === 'guitar' && stemsAvailable ? accentLoop : accentPrimary;
@@ -305,7 +438,7 @@ export function WaveformCanvas({
       const x = timeToX(bar.time) - barWidthPx / 2;
       if (x + barWidthPx < 0 || x > w) continue;
       const barH = Math.max(4, bar.amp * waveH * 0.9);
-      const isPlayed = bar.time <= currentTime && duration > 0;
+      const isPlayed = bar.time <= activeTime && duration > 0;
       ctx.fillStyle = isPlayed ? playedBarColor : '#334155';
       ctx.fillRect(x, centerY - barH / 2, barWidthPx, barH);
     }
@@ -354,8 +487,8 @@ export function WaveformCanvas({
     drawHandle(loop.b, 'B');
 
     // Playhead
-    if (duration > 0 && currentTime >= start && currentTime <= end) {
-      const px = timeToX(currentTime);
+    if (duration > 0 && activeTime >= start && activeTime <= end) {
+      const px = timeToX(activeTime);
       ctx.strokeStyle = textPrimary;
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -374,10 +507,11 @@ export function WaveformCanvas({
   }, [
     peaks,
     duration,
-    currentTime,
+    zoom,
+    viewStart,
+    followPlayhead,
     loop,
     labels,
-    windowRange,
     stemsAvailable,
     analysis,
     showBeatGrid,
@@ -387,17 +521,43 @@ export function WaveformCanvas({
     stemRangeEnd,
   ]);
 
+  const drawRef = useRef(draw);
+  drawRef.current = draw;
+
   useEffect(() => {
     draw();
-  }, [draw]);
+  }, [draw, currentTime]);
+
+  useEffect(() => {
+    if (!subscribeTime) return;
+    return subscribeTime((time) => {
+      liveTimeRef.current = time;
+      drawRef.current();
+    });
+  }, [subscribeTime]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ro = new ResizeObserver(() => draw());
+    const syncSize = (width: number, height: number) => {
+      sizeRef.current = { width, height, dpr: window.devicePixelRatio || 1 };
+      drawRef.current();
+    };
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      syncSize(rect.width, rect.height);
+    }
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const { width, height } = entry.contentRect;
+      if (width > 0 && height > 0) {
+        syncSize(width, height);
+      }
+    });
     ro.observe(canvas);
     return () => ro.disconnect();
-  }, [draw]);
+  }, []);
 
   const clientXToTime = (clientX: number): number => {
     const canvas = canvasRef.current;
@@ -674,9 +834,7 @@ export function WaveformCanvas({
         <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl px-3 py-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2.5">
             {(() => {
-              const curIdx = analysis.chords.findIndex(
-                (c) => currentTime >= c.start && currentTime < c.end,
-              );
+              const curIdx = findChordIndexAtTime(analysis.chords, currentTime);
               const curSeg =
                 curIdx >= 0
                   ? analysis.chords[curIdx]
@@ -688,13 +846,8 @@ export function WaveformCanvas({
               const nowText = curSeg ? formatChordDisplay(curSeg, chordDisplay) : '—';
               const nextText = nextSeg ? formatChordDisplay(nextSeg, chordDisplay) : 'End';
 
-              let activeBeatInBar = 1;
-              for (const b of analysis.beats) {
-                if (b.time <= currentTime + 0.04) activeBeatInBar = b.beatInBar;
-                else break;
-              }
+              const activeBeatInBar = findBeatInBarAtTime(analysis.beats, currentTime);
               const beatsCount = analysis.timeSignature.startsWith('3/') ? 3 : 4;
-              const reviewCount = analysis.chords.filter((c) => !c.agree).length;
 
               return (
                 <>
@@ -1058,4 +1211,4 @@ export function WaveformCanvas({
       )}
     </div>
   );
-}
+});
