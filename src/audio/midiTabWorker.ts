@@ -7,6 +7,7 @@ import {
 } from '../storage/opfsModelCache';
 import {
   MIDI_PITCH_RANGES,
+  type MidiDualTrackLabels,
   type MidiNoteEvent,
   type MidiPitchRangePreset,
   type MidiTabProgress,
@@ -18,6 +19,7 @@ import {
   NUM_CONTOUR_BINS,
   NUM_NOTE_BINS,
   decodeBasicPitchFrames,
+  mergeAndDeduplicateDualTrackNotes,
 } from './midiTabTools';
 import { downmixAndResampleTo22050 } from './musicAnalysisDsp';
 
@@ -43,6 +45,9 @@ export type MidiTabWorkerRequest =
       sampleRate: number;
       left: Float32Array;
       right: Float32Array;
+      secondaryLeft?: Float32Array;
+      secondaryRight?: Float32Array;
+      trackLabels?: MidiDualTrackLabels;
     }
   | {
       type: 'cancel';
@@ -65,6 +70,8 @@ export type MidiTabWorkerResponse =
       rangeEnd: number;
       notes: MidiNoteEvent[];
       backend: 'webgpu' | 'wasm';
+      trackLabels?: MidiDualTrackLabels;
+      dedupedCount?: number;
     }
   | {
       type: 'cancelled';
@@ -189,11 +196,187 @@ function resolveOutputNames(
   return { noteName, onsetName, contourName };
 }
 
+async function runSingleBasicPitchPass(params: {
+  session: ort.InferenceSession;
+  left: Float32Array;
+  right: Float32Array;
+  sampleRate: number;
+  rangePreset: MidiPitchRangePreset;
+  rangeStart: number;
+  rangeEnd: number;
+  jobId: number;
+  signal: AbortSignal;
+  progressBase: number;
+  progressSpan: number;
+  passLabel?: string;
+}): Promise<MidiNoteEvent[] | null> {
+  const {
+    session,
+    left,
+    right,
+    sampleRate,
+    rangePreset,
+    rangeStart,
+    rangeEnd,
+    jobId,
+    signal,
+    progressBase,
+    progressSpan,
+    passLabel,
+  } = params;
+
+  const mono = downmixAndResampleTo22050(left, right, sampleRate);
+  const padPre = OVERLAP_SAMPLES >> 1;
+  const padded = new Float32Array(padPre + mono.length + AUDIO_N_SAMPLES);
+  padded.set(mono, padPre);
+
+  const starts: number[] = [];
+  for (let pos = 0; pos < mono.length; pos += HOP_SAMPLES) {
+    starts.push(pos);
+  }
+  if (starts.length === 0) starts.push(0);
+
+  const inName = session.inputNames[0] ?? 'serving_default_input_2:0';
+  const chunkBuf = new Float32Array(AUDIO_N_SAMPLES);
+  const noteChunks: Float32Array[] = [];
+  const onsetChunks: Float32Array[] = [];
+  const contourChunks: Float32Array[] = [];
+  let totalFrames = 0;
+
+  for (let c = 0; c < starts.length; c++) {
+    if (signal.aborted || activeJobId !== jobId) {
+      return null;
+    }
+
+    postProgress(jobId, {
+      phase: 'transcribing',
+      message: passLabel
+        ? `Transcribing ${passLabel} · window ${c + 1} / ${starts.length}...`
+        : `Transcribing window ${c + 1} / ${starts.length}...`,
+      progress: progressBase + progressSpan * (c / starts.length),
+    });
+
+    const s = starts[c];
+    chunkBuf.set(padded.subarray(s, s + AUDIO_N_SAMPLES));
+    const inTensor = new ort.Tensor('float32', chunkBuf, [1, AUDIO_N_SAMPLES, 1]);
+
+    let outputs: Record<string, ort.Tensor>;
+    try {
+      outputs = await session.run({ [inName]: inTensor });
+    } finally {
+      inTensor.dispose();
+    }
+
+    const { noteName, onsetName, contourName } = resolveOutputNames(
+      outputs,
+      session.outputNames,
+    );
+
+    const noteTensor = outputs[noteName];
+    const onsetTensor = outputs[onsetName];
+    const contourTensor = contourName ? outputs[contourName] : null;
+
+    const chunkFrames = noteTensor.dims[1] || Math.floor(noteTensor.size / NUM_NOTE_BINS);
+    const noteData = (await noteTensor.getData()) as Float32Array;
+    const onsetData = (await onsetTensor.getData()) as Float32Array;
+    const contourData = contourTensor
+      ? ((await contourTensor.getData()) as Float32Array)
+      : null;
+
+    noteTensor.dispose();
+    onsetTensor.dispose();
+    contourTensor?.dispose();
+
+    // Drop half-overlap edges cleanly at chunk boundaries (matching Basic Pitch unwrapping)
+    const trimStart = HALF_OVERLAP_FRAMES;
+    const trimEnd = chunkFrames - HALF_OVERLAP_FRAMES;
+
+    if (trimEnd > trimStart) {
+      const keep = trimEnd - trimStart;
+      noteChunks.push(
+        noteData.slice(trimStart * NUM_NOTE_BINS, trimEnd * NUM_NOTE_BINS),
+      );
+      onsetChunks.push(
+        onsetData.slice(trimStart * NUM_NOTE_BINS, trimEnd * NUM_NOTE_BINS),
+      );
+      if (contourData) {
+        contourChunks.push(
+          contourData.slice(
+            trimStart * NUM_CONTOUR_BINS,
+            trimEnd * NUM_CONTOUR_BINS,
+          ),
+        );
+      }
+      totalFrames += keep;
+    }
+  }
+
+  if (signal.aborted || activeJobId !== jobId) {
+    return null;
+  }
+
+  const stitchedNotes = new Float32Array(totalFrames * NUM_NOTE_BINS);
+  const stitchedOnsets = new Float32Array(totalFrames * NUM_NOTE_BINS);
+  const hasContour = contourChunks.length === noteChunks.length;
+  const stitchedContours = hasContour
+    ? new Float32Array(totalFrames * NUM_CONTOUR_BINS)
+    : null;
+
+  let frameCursor = 0;
+  for (let i = 0; i < noteChunks.length; i++) {
+    const fLen = noteChunks[i].length / NUM_NOTE_BINS;
+    stitchedNotes.set(noteChunks[i], frameCursor * NUM_NOTE_BINS);
+    stitchedOnsets.set(onsetChunks[i], frameCursor * NUM_NOTE_BINS);
+    if (stitchedContours && contourChunks[i]) {
+      stitchedContours.set(contourChunks[i], frameCursor * NUM_CONTOUR_BINS);
+    }
+    frameCursor += fLen;
+  }
+
+  // Anchor each retained window to the audio hop to avoid cumulative drift.
+  const bounds = MIDI_PITCH_RANGES[rangePreset];
+  const framesPerSecond = totalFrames / starts.length * BASIC_PITCH_SAMPLE_RATE / HOP_SAMPLES;
+
+  const rawEvents = decodeBasicPitchFrames(
+    stitchedNotes,
+    stitchedOnsets,
+    stitchedContours,
+    Math.min(totalFrames, Math.ceil((rangeEnd - rangeStart) * framesPerSecond)),
+    {
+      onsetThreshold: 0.28,
+      frameThreshold: 0.22,
+      minFrames: 3,
+      minMidi: bounds.minMidi,
+      maxMidi: bounds.maxMidi,
+      timeOffsetSec: rangeStart,
+      framesPerSecond,
+    },
+  ).filter((ev) => ev.start < rangeEnd);
+
+  return rawEvents.map((ev) => ({
+    ...ev,
+    start: Math.max(rangeStart, ev.start),
+    duration: Math.min(ev.duration, rangeEnd - Math.max(rangeStart, ev.start)),
+  }));
+}
+
 async function handleTranscribe(
   req: Extract<MidiTabWorkerRequest, { type: 'transcribe' }>,
 ): Promise<void> {
-  const { jobId, scope, source, rangePreset, rangeStart, rangeEnd, sampleRate, left, right } =
-    req;
+  const {
+    jobId,
+    scope,
+    source,
+    rangePreset,
+    rangeStart,
+    rangeEnd,
+    sampleRate,
+    left,
+    right,
+    secondaryLeft,
+    secondaryRight,
+    trackLabels,
+  } = req;
 
   activeJobId = jobId;
   activeAbort?.abort();
@@ -208,92 +391,90 @@ async function handleTranscribe(
       return;
     }
 
-    const mono = downmixAndResampleTo22050(left, right, sampleRate);
-    const padPre = OVERLAP_SAMPLES >> 1;
-    const padded = new Float32Array(padPre + mono.length + AUDIO_N_SAMPLES);
-    padded.set(mono, padPre);
+    const isDualPass =
+      source === 'guitar-dual' &&
+      Boolean(secondaryLeft && secondaryRight && secondaryLeft.length > 0);
 
-    const starts: number[] = [];
-    for (let pos = 0; pos < mono.length; pos += HOP_SAMPLES) {
-      starts.push(pos);
-    }
-    if (starts.length === 0) starts.push(0);
+    if (isDualPass && secondaryLeft && secondaryRight) {
+      const leadEvents = await runSingleBasicPitchPass({
+        session,
+        left,
+        right,
+        sampleRate,
+        rangePreset,
+        rangeStart,
+        rangeEnd,
+        jobId,
+        signal,
+        progressBase: 0.08,
+        progressSpan: 0.4,
+        passLabel: trackLabels?.lead ?? 'Lead / Sub-A',
+      });
+      if (!leadEvents) {
+        self.postMessage({ type: 'cancelled', jobId } satisfies MidiTabWorkerResponse);
+        return;
+      }
 
-    const inName = session.inputNames[0] ?? 'serving_default_input_2:0';
-    const chunkBuf = new Float32Array(AUDIO_N_SAMPLES);
-    const noteChunks: Float32Array[] = [];
-    const onsetChunks: Float32Array[] = [];
-    const contourChunks: Float32Array[] = [];
-    let totalFrames = 0;
-
-    for (let c = 0; c < starts.length; c++) {
-      if (signal.aborted || activeJobId !== jobId) {
+      const rhythmEvents = await runSingleBasicPitchPass({
+        session,
+        left: secondaryLeft,
+        right: secondaryRight,
+        sampleRate,
+        rangePreset,
+        rangeStart,
+        rangeEnd,
+        jobId,
+        signal,
+        progressBase: 0.48,
+        progressSpan: 0.4,
+        passLabel: trackLabels?.rhythm ?? 'Rhythm / Sub-B',
+      });
+      if (!rhythmEvents) {
         self.postMessage({ type: 'cancelled', jobId } satisfies MidiTabWorkerResponse);
         return;
       }
 
       postProgress(jobId, {
-        phase: 'transcribing',
-        message: `Transcribing window ${c + 1} / ${starts.length}...`,
-        progress: 0.1 + 0.72 * (c / starts.length),
+        phase: 'decoding',
+        message: 'Deduplicating cross-bleed & building dual-track tab...',
+        progress: 0.93,
       });
 
-      const s = starts[c];
-      chunkBuf.set(padded.subarray(s, s + AUDIO_N_SAMPLES));
-      const inTensor = new ort.Tensor('float32', chunkBuf, [1, AUDIO_N_SAMPLES, 1]);
-
-      let outputs: Record<string, ort.Tensor>;
-      try {
-        outputs = await session.run({ [inName]: inTensor });
-      } finally {
-        inTensor.dispose();
-      }
-
-      const { noteName, onsetName, contourName } = resolveOutputNames(
-        outputs,
-        session.outputNames,
+      const { notes, dedupedCount } = mergeAndDeduplicateDualTrackNotes(
+        leadEvents,
+        rhythmEvents,
       );
 
-      const noteTensor = outputs[noteName];
-      const onsetTensor = outputs[onsetName];
-      const contourTensor = contourName ? outputs[contourName] : null;
-
-      const chunkFrames = noteTensor.dims[1] || Math.floor(noteTensor.size / NUM_NOTE_BINS);
-      const noteData = (await noteTensor.getData()) as Float32Array;
-      const onsetData = (await onsetTensor.getData()) as Float32Array;
-      const contourData = contourTensor
-        ? ((await contourTensor.getData()) as Float32Array)
-        : null;
-
-      noteTensor.dispose();
-      onsetTensor.dispose();
-      contourTensor?.dispose();
-
-      // Drop half-overlap edges cleanly at chunk boundaries (matching Basic Pitch unwrapping)
-      const trimStart = HALF_OVERLAP_FRAMES;
-      const trimEnd = chunkFrames - HALF_OVERLAP_FRAMES;
-
-      if (trimEnd > trimStart) {
-        const keep = trimEnd - trimStart;
-        noteChunks.push(
-          noteData.slice(trimStart * NUM_NOTE_BINS, trimEnd * NUM_NOTE_BINS),
-        );
-        onsetChunks.push(
-          onsetData.slice(trimStart * NUM_NOTE_BINS, trimEnd * NUM_NOTE_BINS),
-        );
-        if (contourData) {
-          contourChunks.push(
-            contourData.slice(
-              trimStart * NUM_CONTOUR_BINS,
-              trimEnd * NUM_CONTOUR_BINS,
-            ),
-          );
-        }
-        totalFrames += keep;
-      }
+      self.postMessage({
+        type: 'result',
+        jobId,
+        scope,
+        source,
+        rangePreset,
+        rangeStart,
+        rangeEnd,
+        notes,
+        backend,
+        trackLabels,
+        dedupedCount,
+      } satisfies MidiTabWorkerResponse);
+      return;
     }
 
-    if (signal.aborted || activeJobId !== jobId) {
+    const singleEvents = await runSingleBasicPitchPass({
+      session,
+      left,
+      right,
+      sampleRate,
+      rangePreset,
+      rangeStart,
+      rangeEnd,
+      jobId,
+      signal,
+      progressBase: 0.1,
+      progressSpan: 0.78,
+    });
+    if (!singleEvents) {
       self.postMessage({ type: 'cancelled', jobId } satisfies MidiTabWorkerResponse);
       return;
     }
@@ -301,52 +482,8 @@ async function handleTranscribe(
     postProgress(jobId, {
       phase: 'decoding',
       message: 'Decoding notes, pitch bends & fretboard tab...',
-      progress: 0.9,
+      progress: 0.92,
     });
-
-    const stitchedNotes = new Float32Array(totalFrames * NUM_NOTE_BINS);
-    const stitchedOnsets = new Float32Array(totalFrames * NUM_NOTE_BINS);
-    const hasContour = contourChunks.length === noteChunks.length;
-    const stitchedContours = hasContour
-      ? new Float32Array(totalFrames * NUM_CONTOUR_BINS)
-      : null;
-
-    let frameCursor = 0;
-    for (let i = 0; i < noteChunks.length; i++) {
-      const fLen = noteChunks[i].length / NUM_NOTE_BINS;
-      stitchedNotes.set(noteChunks[i], frameCursor * NUM_NOTE_BINS);
-      stitchedOnsets.set(onsetChunks[i], frameCursor * NUM_NOTE_BINS);
-      if (stitchedContours && contourChunks[i]) {
-        stitchedContours.set(contourChunks[i], frameCursor * NUM_CONTOUR_BINS);
-      }
-      frameCursor += fLen;
-    }
-
-    // Anchor each retained window to the audio hop to avoid cumulative drift.
-    const bounds = MIDI_PITCH_RANGES[rangePreset];
-    const framesPerSecond = totalFrames / starts.length * BASIC_PITCH_SAMPLE_RATE / HOP_SAMPLES;
-
-    const rawEvents = decodeBasicPitchFrames(
-      stitchedNotes,
-      stitchedOnsets,
-      stitchedContours,
-      Math.min(totalFrames, Math.ceil((rangeEnd - rangeStart) * framesPerSecond)),
-      {
-        onsetThreshold: 0.28,
-        frameThreshold: 0.22,
-        minFrames: 3,
-        minMidi: bounds.minMidi,
-        maxMidi: bounds.maxMidi,
-        timeOffsetSec: rangeStart,
-        framesPerSecond,
-      },
-    ).filter((ev) => ev.start < rangeEnd);
-
-    const clampedEvents = rawEvents.map((ev) => ({
-      ...ev,
-      start: Math.max(rangeStart, ev.start),
-      duration: Math.min(ev.duration, rangeEnd - Math.max(rangeStart, ev.start)),
-    }));
 
     self.postMessage({
       type: 'result',
@@ -356,7 +493,7 @@ async function handleTranscribe(
       rangePreset,
       rangeStart,
       rangeEnd,
-      notes: clampedEvents,
+      notes: singleEvents,
       backend,
     } satisfies MidiTabWorkerResponse);
   } catch (err) {

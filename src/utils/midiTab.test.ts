@@ -4,6 +4,7 @@ import {
   decodeBasicPitchFrames,
   encodeStandardMidiFile,
   generateAsciiTab,
+  mergeAndDeduplicateDualTrackNotes,
   MIDI_OFFSET,
   NUM_CONTOUR_BINS,
   NUM_NOTE_BINS,
@@ -146,4 +147,64 @@ it('only offers isolated audio within the separated region', () => {
   expect(stemRangeCovers(stems, 10, 12)).toBe(true);
   expect(stemRangeCovers(stems, 9, 11)).toBe(false);
   expect(stemRangeCovers(stems, 10, 13)).toBe(false);
+});
+
+describe('dual-track lead + rhythm MIDI integration', () => {
+  it('deduplicates cross-bleed notes at matching pitch while keeping distinct notes per track', () => {
+    const lead: MidiNoteEvent[] = [
+      { ...note(76), id: 'n-76-0', start: 0.5, duration: 0.4, confidence: 0.92 },
+      { ...note(64), id: 'n-64-0', start: 0.52, duration: 0.35, confidence: 0.38 },
+      { ...note(79), id: 'n-79-1', start: 1.5, duration: 0.3, confidence: 0.88 },
+    ];
+    const rhythm: MidiNoteEvent[] = [
+      // Bleed from lead note 76 within 70ms onset tolerance (lower confidence)
+      { ...note(76), id: 'n-76-b', start: 0.54, duration: 0.3, confidence: 0.42 },
+      // Real rhythm chord root 64 (stronger than lead bleed)
+      { ...note(64), id: 'n-64-r', start: 0.5, duration: 0.5, confidence: 0.89 },
+      // Same pitch as 79 later, outside overlap/tolerance -> both survive
+      { ...note(79), id: 'n-79-r', start: 2.4, duration: 0.3, confidence: 0.81 },
+    ];
+
+    const { notes, dedupedCount } = mergeAndDeduplicateDualTrackNotes(lead, rhythm);
+    expect(dedupedCount).toBe(2);
+    expect(notes).toHaveLength(4);
+    expect(notes.find((n) => n.midi === 76)?.track).toBe('lead');
+    expect(notes.find((n) => n.midi === 64)?.track).toBe('rhythm');
+    expect(notes.filter((n) => n.midi === 79)).toHaveLength(2);
+    expect(new Set(notes.map((n) => n.id)).size).toBe(4);
+  });
+
+  it('writes a valid 3-track SMF Type-1 MIDI file when lead and rhythm notes are present', async () => {
+    const dualNotes: MidiNoteEvent[] = [
+      { ...note(76), id: 'lead-1', track: 'lead', start: 0.25, duration: 0.5, bendSemitones: 2 },
+      { ...note(52), id: 'rhythm-1', track: 'rhythm', start: 0.25, duration: 0.75, bendSemitones: 0 },
+    ];
+
+    const blob = encodeStandardMidiFile(dualNotes, 120, 0, {
+      lead: 'Lead Guitar',
+      rhythm: 'Rhythm Guitar',
+    });
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const view = new DataView(bytes.buffer);
+    const dec = new TextDecoder();
+
+    expect(dec.decode(bytes.slice(0, 4))).toBe('MThd');
+    expect(view.getUint16(8)).toBe(1); // Format 1
+    expect(view.getUint16(10)).toBe(3); // Tempo + Lead + Rhythm
+
+    // Verify all 3 MTrk chunk boundaries & End-Of-Track markers
+    let pos = 14;
+    const chunkNames: string[] = [];
+    for (let t = 0; t < 3; t++) {
+      expect(dec.decode(bytes.slice(pos, pos + 4))).toBe('MTrk');
+      const len = view.getUint32(pos + 4);
+      const body = bytes.slice(pos + 8, pos + 8 + len);
+      expect([...body.slice(-4)]).toEqual([0x00, 0xff, 0x2f, 0x00]);
+      chunkNames.push(dec.decode(body));
+      pos += 8 + len;
+    }
+    expect(pos).toBe(bytes.length);
+    expect(chunkNames[1]).toContain('Lead Guitar');
+    expect(chunkNames[2]).toContain('Rhythm Guitar');
+  });
 });

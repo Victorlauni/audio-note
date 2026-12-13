@@ -1,4 +1,13 @@
+export type MidiNoteTrack = 'lead' | 'rhythm';
+export type MidiTrackFilter = 'both' | 'lead' | 'rhythm';
+
+export interface MidiDualTrackLabels {
+  lead: string;
+  rhythm: string;
+}
+
 export type MidiTabSource =
+  | 'guitar-dual'
   | 'guitar'
   | 'guitar-sub-a'
   | 'guitar-sub-b'
@@ -68,6 +77,7 @@ export interface MidiNoteEvent {
   velocity: number;
   bendSemitones: number;
   preferredString?: number;
+  track?: MidiNoteTrack;
 }
 
 export interface StoredProjectMidiTab {
@@ -80,6 +90,8 @@ export interface StoredProjectMidiTab {
   notes: MidiNoteEvent[];
   backend: 'webgpu' | 'wasm';
   createdAt: number;
+  trackLabels?: MidiDualTrackLabels;
+  dedupedCount?: number;
 }
 
 export interface MidiTabProgress {

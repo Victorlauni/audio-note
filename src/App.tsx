@@ -257,7 +257,9 @@ export default function App() {
     if (!projectStems) return 'full';
     const choice = midiSourceChoice ?? 'guitar';
     if (
-      (choice === 'guitar-sub-a' || choice === 'guitar-sub-b') &&
+      (choice === 'guitar-dual' ||
+        choice === 'guitar-sub-a' ||
+        choice === 'guitar-sub-b') &&
       (!stemMixer.guitarSplit?.enabled || !guitarSubStems)
     ) {
       return 'guitar';
@@ -1378,8 +1380,48 @@ export default function App() {
       try {
         let left = pcm.left;
         let right = pcm.right;
+        let secondaryLeft: Float32Array | undefined;
+        let secondaryRight: Float32Array | undefined;
+        let trackLabels: { lead: string; rhythm: string } | undefined;
+
         if (stems) {
-          if (
+          if (midiSource === 'guitar-dual' && guitarSubStems) {
+            const [leadL, leadR] = mixStemsIntoBaseBuffer(
+              [pcm.left, pcm.right],
+              stems,
+              { guitar: 0, bass: 0, drums: 0, vocals: 0, piano: 0, other: 0 },
+              pcm.sampleRate,
+              {
+                subA: guitarSubStems.subA,
+                subB: guitarSubStems.subB,
+                gainA: 1,
+                gainB: 0,
+              },
+            );
+            const [rhyL, rhyR] = mixStemsIntoBaseBuffer(
+              [pcm.left, pcm.right],
+              stems,
+              { guitar: 0, bass: 0, drums: 0, vocals: 0, piano: 0, other: 0 },
+              pcm.sampleRate,
+              {
+                subA: guitarSubStems.subA,
+                subB: guitarSubStems.subB,
+                gainA: 0,
+                gainB: 1,
+              },
+            );
+            left = leadL;
+            right = leadR;
+            secondaryLeft = rhyL;
+            secondaryRight = rhyR;
+            const gs =
+              stemMixerRef.current.guitarSplit ?? createDefaultGuitarSplitState();
+            const splitLabels = getGuitarSplitLabels(gs.mode, gs.targetPan);
+            trackLabels = {
+              lead: splitLabels.aName,
+              rhythm: splitLabels.bName,
+            };
+          } else if (
             (midiSource === 'guitar-sub-a' || midiSource === 'guitar-sub-b') &&
             guitarSubStems
           ) {
@@ -1420,6 +1462,9 @@ export default function App() {
           sampleRate: pcm.sampleRate,
           left: left.subarray(startSample, endSample),
           right: right.subarray(startSample, endSample),
+          secondaryLeft: secondaryLeft?.subarray(startSample, endSample),
+          secondaryRight: secondaryRight?.subarray(startSample, endSample),
+          trackLabels,
           onProgress: (progress) => {
             if (midiJobRef.current === job) setMidiProgress(progress);
           },

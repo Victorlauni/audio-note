@@ -1,4 +1,5 @@
 import type {
+  MidiDualTrackLabels,
   MidiPitchRangePreset,
   MidiTabProgress,
   MidiTabScope,
@@ -24,6 +25,9 @@ export interface TranscribeMidiParams {
   sampleRate: number;
   left: Float32Array;
   right: Float32Array;
+  secondaryLeft?: Float32Array;
+  secondaryRight?: Float32Array;
+  trackLabels?: MidiDualTrackLabels;
   onProgress?: (progress: MidiTabProgress) => void;
 }
 
@@ -76,6 +80,8 @@ export class MidiTabRunner {
         notes: msg.notes,
         backend: msg.backend,
         createdAt: Date.now(),
+        trackLabels: msg.trackLabels,
+        dedupedCount: msg.dedupedCount,
       });
     };
 
@@ -106,6 +112,12 @@ export class MidiTabRunner {
 
     const leftCopy = new Float32Array(params.left);
     const rightCopy = new Float32Array(params.right);
+    const secLeftCopy = params.secondaryLeft
+      ? new Float32Array(params.secondaryLeft)
+      : undefined;
+    const secRightCopy = params.secondaryRight
+      ? new Float32Array(params.secondaryRight)
+      : undefined;
 
     return new Promise<StoredProjectMidiTab>((resolve, reject) => {
       this.activeJob = { jobId, params, resolve, reject };
@@ -120,9 +132,16 @@ export class MidiTabRunner {
         sampleRate: params.sampleRate,
         left: leftCopy,
         right: rightCopy,
+        secondaryLeft: secLeftCopy,
+        secondaryRight: secRightCopy,
+        trackLabels: params.trackLabels,
       };
+      const transfers: ArrayBuffer[] = [leftCopy.buffer, rightCopy.buffer];
+      if (secLeftCopy && secRightCopy) {
+        transfers.push(secLeftCopy.buffer, secRightCopy.buffer);
+      }
       try {
-        worker.postMessage(req, [leftCopy.buffer, rightCopy.buffer]);
+        worker.postMessage(req, transfers);
       } catch (error) {
         this.activeJob = null;
         reject(error);

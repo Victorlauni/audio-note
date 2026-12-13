@@ -30,18 +30,23 @@ import {
   type CachedBasicPitchInfo,
 } from '../storage/opfsModelCache';
 import type { BeatEvent } from '../types/analysis';
+import type {
+  GuitarTuningId,
+  MidiDualTrackLabels,
+  MidiNoteEvent,
+  MidiNoteTrack,
+  MidiPitchRangePreset,
+  MidiQuantizeMode,
+  MidiTabProgress,
+  MidiTabScope,
+  MidiTabSource,
+  MidiTrackFilter,
+  StoredProjectMidiTab,
+} from '../types/midiTab';
 import {
   GUITAR_TUNINGS,
   MIDI_PITCH_RANGES,
   midiToNoteName,
-  type GuitarTuningId,
-  type MidiNoteEvent,
-  type MidiPitchRangePreset,
-  type MidiQuantizeMode,
-  type MidiTabProgress,
-  type MidiTabScope,
-  type MidiTabSource,
-  type StoredProjectMidiTab,
 } from '../types/midiTab';
 import type { LoopRegion } from '../types/project';
 import type { StoredProjectStems } from '../types/stems';
@@ -144,11 +149,16 @@ export const MidiTabPanel = memo(function MidiTabPanel({
   const [minDurationMs, setMinDurationMs] = useState<number>(70);
   const [quantizeMode, setQuantizeMode] = useState<MidiQuantizeMode>('1/16');
   const [tuningId, setTuningId] = useState<GuitarTuningId>('standard');
+  const [trackFilter, setTrackFilter] = useState<MidiTrackFilter>('both');
   const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
   const [showAscii, setShowAscii] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const [viewport, setViewport] = useState({ left: 0, width: 1200 });
+
+  useEffect(() => {
+    setTrackFilter('both');
+  }, [midiTab?.createdAt]);
 
   const hasValidLoop = loop.a !== null && loop.b !== null && loop.b - loop.a >= 0.25;
   const loopDur = hasValidLoop && loop.a !== null && loop.b !== null ? loop.b - loop.a : 0;
@@ -156,7 +166,16 @@ export const MidiTabPanel = memo(function MidiTabPanel({
     !stemRangeCovers(stems, loop.a, loop.b);
   const needsFullMixForSong = source !== 'full' && stems?.scope === 'loop';
 
-  const visibleNotes = useMemo(() => {
+  const hasDualTracks = useMemo(
+    () =>
+      Boolean(
+        midiTab?.notes.some((n) => n.track === 'lead') ||
+          midiTab?.notes.some((n) => n.track === 'rhythm'),
+      ),
+    [midiTab],
+  );
+
+  const quantizedBaseNotes = useMemo(() => {
     if (!midiTab) return [];
     const safeBpm = bpm || 120;
     return midiTab.notes
@@ -176,15 +195,100 @@ export const MidiTabPanel = memo(function MidiTabPanel({
       .sort((a, b) => a.start - b.start || a.midi - b.midi);
   }, [beats, bpm, confThreshold, midiTab, minDurationMs, quantizeMode]);
 
-  const fretMap = useMemo(
-    () => solveGuitarFretboard(visibleNotes, tuningId),
-    [tuningId, visibleNotes],
+  const { leadCount, rhythmCount } = useMemo(() => {
+    let lead = 0;
+    let rhythm = 0;
+    for (const n of quantizedBaseNotes) {
+      if (n.track === 'lead') lead++;
+      else if (n.track === 'rhythm') rhythm++;
+    }
+    return { leadCount: lead, rhythmCount: rhythm };
+  }, [quantizedBaseNotes]);
+
+  const visibleNotes = useMemo(() => {
+    if (!hasDualTracks || trackFilter === 'both') return quantizedBaseNotes;
+    return quantizedBaseNotes.filter((n) => n.track === trackFilter);
+  }, [hasDualTracks, quantizedBaseNotes, trackFilter]);
+
+  const fretMap = useMemo(() => {
+    if (!hasDualTracks) {
+      return solveGuitarFretboard(visibleNotes, tuningId);
+    }
+    const leadMap = solveGuitarFretboard(
+      visibleNotes.filter((n) => n.track !== 'rhythm'),
+      tuningId,
+    );
+    const rhythmMap = solveGuitarFretboard(
+      visibleNotes.filter((n) => n.track === 'rhythm'),
+      tuningId,
+    );
+    const combined = new Map<string, { stringIdx: number; fret: number }>();
+    for (const [id, pos] of leadMap) combined.set(id, pos);
+    for (const [id, pos] of rhythmMap) combined.set(id, pos);
+    return combined;
+  }, [hasDualTracks, tuningId, visibleNotes]);
+
+  const dualLabels: MidiDualTrackLabels = useMemo(
+    () => ({
+      lead: midiTab?.trackLabels?.lead ?? 'Guitar · Lead',
+      rhythm: midiTab?.trackLabels?.rhythm ?? 'Guitar · Rhythm',
+    }),
+    [midiTab?.trackLabels],
   );
 
   const asciiPreview = useMemo(() => {
     if (!showAscii || !midiTab || !fretMap.size) return null;
-    return generateAsciiTab(visibleNotes, fretMap, tuningId, midiTab.rangeStart, midiTab.rangeEnd, bpm);
-  }, [showAscii, midiTab, visibleNotes, fretMap, tuningId, bpm]);
+    if (hasDualTracks && trackFilter === 'both') {
+      const leadNotes = visibleNotes.filter((n) => n.track === 'lead');
+      const rhythmNotes = visibleNotes.filter((n) => n.track === 'rhythm');
+      const sections: string[] = [];
+      if (leadNotes.length > 0) {
+        sections.push(
+          `=== ${dualLabels.lead} ===\n` +
+            generateAsciiTab(
+              leadNotes,
+              fretMap,
+              tuningId,
+              midiTab.rangeStart,
+              midiTab.rangeEnd,
+              bpm,
+            ),
+        );
+      }
+      if (rhythmNotes.length > 0) {
+        sections.push(
+          `=== ${dualLabels.rhythm} ===\n` +
+            generateAsciiTab(
+              rhythmNotes,
+              fretMap,
+              tuningId,
+              midiTab.rangeStart,
+              midiTab.rangeEnd,
+              bpm,
+            ),
+        );
+      }
+      return sections.join('\n\n');
+    }
+    return generateAsciiTab(
+      visibleNotes,
+      fretMap,
+      tuningId,
+      midiTab.rangeStart,
+      midiTab.rangeEnd,
+      bpm,
+    );
+  }, [
+    showAscii,
+    midiTab,
+    fretMap,
+    hasDualTracks,
+    trackFilter,
+    visibleNotes,
+    dualLabels,
+    tuningId,
+    bpm,
+  ]);
 
   useEffect(() => setCopyStatus('idle'), [asciiPreview]);
   useEffect(() => {
@@ -303,6 +407,16 @@ export const MidiTabPanel = memo(function MidiTabPanel({
     onUpdateNotes(nextNotes);
   }, [midiTab, onUpdateNotes, selectedNote]);
 
+  const handleToggleSelectedTrack = useCallback(() => {
+    if (!midiTab || !selectedNote || !selectedNote.track) return;
+    const nextTrack: MidiNoteTrack =
+      selectedNote.track === 'lead' ? 'rhythm' : 'lead';
+    const nextNotes = midiTab.notes.map((n) =>
+      n.id === selectedNote.id ? { ...n, track: nextTrack } : n,
+    );
+    onUpdateNotes(nextNotes);
+  }, [midiTab, onUpdateNotes, selectedNote]);
+
   // --- STATE 2: TRANSCRIBING PROGRESS ---
   if (progress) {
     const pct = Math.round(clamp(progress.progress, 0, 1) * 100);
@@ -315,7 +429,14 @@ export const MidiTabPanel = memo(function MidiTabPanel({
               Transcribing Audio to MIDI &amp; Guitar Tab
             </span>
             <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--bg-card)] border border-[var(--border-subtle)] text-emerald-300">
-              Basic Pitch · {source.toUpperCase()}
+              Basic Pitch ·{' '}
+              {source === 'guitar-dual'
+                ? 'DUAL LEAD + RHYTHM'
+                : source === 'guitar-sub-a'
+                  ? 'GUITAR SUB-A'
+                  : source === 'guitar-sub-b'
+                    ? 'GUITAR SUB-B'
+                    : source.toUpperCase()}
             </span>
           </div>
           <button
@@ -415,6 +536,16 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             <div className="inline-flex flex-wrap rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)] p-0.5 gap-0.5">
               {(
                 [
+                  ...(guitarSplitSources?.enabled
+                    ? [
+                        [
+                          'guitar-dual',
+                          'Dual: Lead + Rhythm ★',
+                          true,
+                          !guitarSplitSources.ready,
+                        ] as const,
+                      ]
+                    : []),
                   ['guitar', 'Guitar Stem ★', true, false],
                   ...(guitarSplitSources?.enabled
                     ? [
@@ -450,15 +581,19 @@ export const MidiTabPanel = memo(function MidiTabPanel({
                         ? 'Separate AI Stems first for isolated guitar/bass/piano transcription'
                         : splitPending
                           ? 'Computing split guitar sub-tracks…'
-                          : `Transcribe using ${label}`
+                          : srcKey === 'guitar-dual'
+                            ? 'Transcribes both Lead & Rhythm sub-tracks separately, deduplicates bleed, and exports 2-track MIDI'
+                            : `Transcribe using ${label}`
                     }
                     className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                       selected
-                        ? srcKey === 'guitar-sub-a'
-                          ? 'bg-amber-400 text-slate-950 font-semibold'
-                          : srcKey === 'guitar-sub-b'
-                            ? 'bg-sky-400 text-slate-950 font-semibold'
-                            : 'bg-emerald-400 text-slate-950 font-semibold'
+                        ? srcKey === 'guitar-dual'
+                          ? 'bg-gradient-to-r from-amber-400 to-sky-400 text-slate-950 font-semibold'
+                          : srcKey === 'guitar-sub-a'
+                            ? 'bg-amber-400 text-slate-950 font-semibold'
+                            : srcKey === 'guitar-sub-b'
+                              ? 'bg-sky-400 text-slate-950 font-semibold'
+                              : 'bg-emerald-400 text-slate-950 font-semibold'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                     }`}
                   >
@@ -660,18 +795,62 @@ export const MidiTabPanel = memo(function MidiTabPanel({
               </option>
             ))}
           </select>
+
+          {hasDualTracks && (
+            <div
+              className="inline-flex rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] p-0.5 gap-0.5"
+              title="Filter between combined Lead + Rhythm or view each track separately"
+            >
+              {(
+                [
+                  ['both', `Both (${quantizedBaseNotes.length})`],
+                  ['lead', `Lead (${leadCount})`],
+                  ['rhythm', `Rhythm (${rhythmCount})`],
+                ] as const
+              ).map(([fk, label]) => (
+                <button
+                  key={fk}
+                  type="button"
+                  onClick={() => setTrackFilter(fk)}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                    trackFilter === fk
+                      ? fk === 'lead'
+                        ? 'bg-amber-400 text-slate-950 font-semibold'
+                        : fk === 'rhythm'
+                          ? 'bg-sky-400 text-slate-950 font-semibold'
+                          : 'bg-slate-200 text-slate-950 font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             disabled={visibleNotes.length === 0}
-            onClick={() => downloadMidiFile(visibleNotes, bpm || 120, trackTitle, rangeStart)}
+            onClick={() =>
+              downloadMidiFile(
+                visibleNotes,
+                bpm || 120,
+                trackTitle,
+                rangeStart,
+                midiTab.trackLabels,
+              )
+            }
             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[var(--accent-primary)] text-slate-950 hover:opacity-90 disabled:opacity-40 cursor-pointer"
-            title="Download filtered notes & pitch bends as Standard MIDI (.mid)"
+            title={
+              hasDualTracks && trackFilter === 'both'
+                ? 'Download 2-track SMF Type-1 MIDI (Lead + Rhythm)'
+                : 'Download filtered notes & pitch bends as Standard MIDI (.mid)'
+            }
           >
             <Download className="w-3 h-3" />
-            <span>.MID</span>
+            <span>{hasDualTracks && trackFilter === 'both' ? '2-Track .MID' : '.MID'}</span>
           </button>
 
           <button
@@ -715,12 +894,17 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             </span>
             <span className="font-mono">
               {visibleNotes.length} / {midiTab.notes.length} notes ·{' '}
-              {midiTab.source === 'guitar-sub-a'
-                ? 'GUITAR SUB-A'
-                : midiTab.source === 'guitar-sub-b'
-                  ? 'GUITAR SUB-B'
-                  : midiTab.source.toUpperCase()}{' '}
+              {midiTab.source === 'guitar-dual'
+                ? 'DUAL LEAD + RHYTHM'
+                : midiTab.source === 'guitar-sub-a'
+                  ? 'GUITAR SUB-A'
+                  : midiTab.source === 'guitar-sub-b'
+                    ? 'GUITAR SUB-B'
+                    : midiTab.source.toUpperCase()}{' '}
               · {midiTab.backend.toUpperCase()}
+              {midiTab.dedupedCount && midiTab.dedupedCount > 0
+                ? ` · ${midiTab.dedupedCount} bleed deduped`
+                : ''}
             </span>
           </div>
           {visibleNotes.length > fretMap.size && (
@@ -818,17 +1002,25 @@ export const MidiTabPanel = memo(function MidiTabPanel({
                         type="button"
                         onClick={() => handleSelectNote(n)}
                         style={{ left: x, top: y }}
-                        title={`${midiToNoteName(n.midi)} · Str ${pos.stringIdx + 1} Fret ${pos.fret} (${Math.round(n.confidence * 100)}%)`}
+                        title={`${n.track ? `[${n.track === 'lead' ? 'Lead' : 'Rhythm'}] ` : ''}${midiToNoteName(n.midi)} · Str ${pos.stringIdx + 1} Fret ${pos.fret} (${Math.round(n.confidence * 100)}%)`}
                         className={`absolute -translate-x-1/2 -translate-y-1/2 min-w-[22px] h-[19px] px-1 rounded border font-mono text-[11px] font-bold flex items-center justify-center cursor-pointer transition ${
                           isActiveNow
                             ? 'bg-emerald-400 border-emerald-300 text-slate-950 z-10'
                             : isSelected
                               ? 'bg-emerald-500/25 border-emerald-400 text-emerald-100 ring-2 ring-emerald-400/25 z-10'
-                              : n.bendSemitones > 0
-                                ? 'bg-[#162032] border-amber-400/70 text-amber-200 hover:border-emerald-400'
-                                : n.confidence < 0.5
-                                  ? 'bg-[#162032] border-dashed border-slate-500 text-slate-300 opacity-75 hover:border-emerald-400'
-                                  : 'bg-[#162032] border-slate-600 text-[var(--text-primary)] hover:border-emerald-400'
+                              : hasDualTracks && n.track === 'lead'
+                                ? n.confidence < 0.5
+                                  ? 'bg-[#1f1a10] border-dashed border-amber-400/70 text-amber-200 opacity-80 hover:border-amber-300'
+                                  : 'bg-[#221b0f] border-amber-400/80 text-amber-100 hover:border-amber-300'
+                                : hasDualTracks && n.track === 'rhythm'
+                                  ? n.confidence < 0.5
+                                    ? 'bg-[#101c2a] border-dashed border-sky-400/65 text-sky-200 opacity-80 hover:border-sky-300'
+                                    : 'bg-[#111e2d] border-sky-400/75 text-sky-100 hover:border-sky-300'
+                                  : n.bendSemitones > 0
+                                    ? 'bg-[#162032] border-amber-400/70 text-amber-200 hover:border-emerald-400'
+                                    : n.confidence < 0.5
+                                      ? 'bg-[#162032] border-dashed border-slate-500 text-slate-300 opacity-75 hover:border-emerald-400'
+                                      : 'bg-[#162032] border-slate-600 text-[var(--text-primary)] hover:border-emerald-400'
                         }`}
                       >
                         {label}
@@ -867,15 +1059,23 @@ export const MidiTabPanel = memo(function MidiTabPanel({
                         type="button"
                         onClick={() => handleSelectNote(n)}
                         style={{ left, width, top }}
-                        title={`${midiToNoteName(n.midi)} (${Math.round(n.confidence * 100)}%)`}
+                        title={`${n.track ? `[${n.track === 'lead' ? 'Lead' : 'Rhythm'}] ` : ''}${midiToNoteName(n.midi)} (${Math.round(n.confidence * 100)}%)`}
                         className={`absolute h-2.5 rounded-sm border cursor-pointer ${
                           isActiveNow
                             ? 'bg-emerald-400 border-emerald-200 z-10'
                             : isSelected
                               ? 'bg-emerald-500/60 border-emerald-300 z-10'
-                              : n.confidence < 0.5
-                                ? 'bg-amber-500/30 border-dashed border-amber-400/75'
-                                : 'bg-sky-400/45 border-sky-400/85 hover:bg-sky-400/70'
+                              : hasDualTracks && n.track === 'lead'
+                                ? n.confidence < 0.5
+                                  ? 'bg-amber-400/30 border-dashed border-amber-300/80'
+                                  : 'bg-amber-400/55 border-amber-300/90 hover:bg-amber-400/75'
+                                : hasDualTracks && n.track === 'rhythm'
+                                  ? n.confidence < 0.5
+                                    ? 'bg-sky-400/25 border-dashed border-sky-400/70'
+                                    : 'bg-sky-400/45 border-sky-400/85 hover:bg-sky-400/70'
+                                  : n.confidence < 0.5
+                                    ? 'bg-amber-500/30 border-dashed border-amber-400/75'
+                                    : 'bg-sky-400/45 border-sky-400/85 hover:bg-sky-400/70'
                         }`}
                       >
                         {n.bendSemitones > 0 && (
@@ -909,6 +1109,17 @@ export const MidiTabPanel = memo(function MidiTabPanel({
               <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-mono font-semibold">
                 {midiToNoteName(selectedNote.midi)} (MIDI {selectedNote.midi})
               </span>
+              {selectedNote.track && (
+                <span
+                  className={`px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${
+                    selectedNote.track === 'lead'
+                      ? 'bg-amber-500/15 border-amber-400/45 text-amber-200'
+                      : 'bg-sky-500/15 border-sky-400/45 text-sky-200'
+                  }`}
+                >
+                  {selectedNote.track === 'lead' ? 'Lead Track' : 'Rhythm Track'}
+                </span>
+              )}
               {pos && (
                 <span className="px-2 py-0.5 rounded bg-[var(--bg-app)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)]">
                   String {pos.stringIdx + 1} ({sName}) · Fret {pos.fret}
@@ -923,6 +1134,20 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {selectedNote.track && (
+                <button
+                  type="button"
+                  onClick={handleToggleSelectedTrack}
+                  className={`px-2 py-1 rounded text-[11px] font-medium border cursor-pointer ${
+                    selectedNote.track === 'lead'
+                      ? 'bg-sky-500/10 border-sky-400/45 text-sky-200 hover:bg-sky-500/20'
+                      : 'bg-amber-500/10 border-amber-400/45 text-amber-200 hover:bg-amber-500/20'
+                  }`}
+                  title="Reassign this note to the other guitar track"
+                >
+                  {selectedNote.track === 'lead' ? 'Move to Rhythm' : 'Move to Lead'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => handleShiftString(-1)}

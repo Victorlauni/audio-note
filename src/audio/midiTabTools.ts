@@ -2,6 +2,7 @@ import type { BeatEvent } from '../types/analysis';
 import {
   GUITAR_TUNINGS,
   type GuitarTuningId,
+  type MidiDualTrackLabels,
   type MidiNoteEvent,
   type MidiQuantizeMode,
 } from '../types/midiTab';
@@ -304,6 +305,116 @@ export function generateAsciiTab(
   return blocks.join('\n\n');
 }
 
+export interface DualTrackMergeOptions {
+  onsetToleranceSec?: number;
+  minOverlapRatio?: number;
+}
+
+function noteStrength(note: MidiNoteEvent): number {
+  return note.confidence + Math.min(0.08, note.duration * 0.05);
+}
+
+/**
+ * Merges independently decoded Lead (`subA`) and Rhythm (`subB`) note lists into a
+ * dual-track `MidiNoteEvent[]`, suppressing same-pitch bleed duplicates one-to-one
+ * in favor of whichever sub-track has stronger confidence/sustain.
+ */
+export function mergeAndDeduplicateDualTrackNotes(
+  leadNotes: MidiNoteEvent[],
+  rhythmNotes: MidiNoteEvent[],
+  opts: DualTrackMergeOptions = {},
+): { notes: MidiNoteEvent[]; dedupedCount: number } {
+  const onsetToleranceSec = opts.onsetToleranceSec ?? 0.07;
+  const minOverlapRatio = opts.minOverlapRatio ?? 0.45;
+
+  const taggedLead: MidiNoteEvent[] = leadNotes.map((n, i) => ({
+    ...n,
+    id: n.id.startsWith('lead-') ? n.id : `lead-${n.id || i}`,
+    track: 'lead',
+  }));
+  const taggedRhythm: MidiNoteEvent[] = rhythmNotes.map((n, i) => ({
+    ...n,
+    id: n.id.startsWith('rhythm-') ? n.id : `rhythm-${n.id || i}`,
+    track: 'rhythm',
+  }));
+
+  const dropLead = new Set<number>();
+  const dropRhythm = new Set<number>();
+
+  // Group candidate indices by rounded MIDI pitch for fast matching
+  const rhythmByMidi = new Map<number, number[]>();
+  for (let rIdx = 0; rIdx < taggedRhythm.length; rIdx++) {
+    const m = Math.round(taggedRhythm[rIdx].midi);
+    const list = rhythmByMidi.get(m);
+    if (list) list.push(rIdx);
+    else rhythmByMidi.set(m, [rIdx]);
+  }
+
+  interface MatchPair {
+    lIdx: number;
+    rIdx: number;
+    score: number;
+  }
+  const pairs: MatchPair[] = [];
+
+  for (let lIdx = 0; lIdx < taggedLead.length; lIdx++) {
+    const a = taggedLead[lIdx];
+    const candidates = rhythmByMidi.get(Math.round(a.midi));
+    if (!candidates) continue;
+
+    const aEnd = a.start + a.duration;
+    for (const rIdx of candidates) {
+      const b = taggedRhythm[rIdx];
+      const bEnd = b.start + b.duration;
+      const onsetDiff = Math.abs(a.start - b.start);
+      const overlap = Math.max(0, Math.min(aEnd, bEnd) - Math.max(a.start, b.start));
+      const minDur = Math.max(0.01, Math.min(a.duration, b.duration));
+      const overlapRatio = overlap / minDur;
+
+      if (onsetDiff <= onsetToleranceSec || overlapRatio >= minOverlapRatio) {
+        pairs.push({
+          lIdx,
+          rIdx,
+          score: overlapRatio * 2 - onsetDiff,
+        });
+      }
+    }
+  }
+
+  // Greedy 1-to-1 matching starting from closest/most-overlapping pairs
+  pairs.sort((x, y) => y.score - x.score);
+  let dedupedCount = 0;
+
+  for (const { lIdx, rIdx } of pairs) {
+    if (dropLead.has(lIdx) || dropRhythm.has(rIdx)) continue;
+    const a = taggedLead[lIdx];
+    const b = taggedRhythm[rIdx];
+    if (noteStrength(a) >= noteStrength(b)) {
+      dropRhythm.add(rIdx);
+    } else {
+      dropLead.add(lIdx);
+    }
+    dedupedCount++;
+  }
+
+  const merged: MidiNoteEvent[] = [];
+  for (let i = 0; i < taggedLead.length; i++) {
+    if (!dropLead.has(i)) merged.push(taggedLead[i]);
+  }
+  for (let i = 0; i < taggedRhythm.length; i++) {
+    if (!dropRhythm.has(i)) merged.push(taggedRhythm[i]);
+  }
+
+  merged.sort(
+    (a, b) =>
+      a.start - b.start ||
+      (a.track === b.track ? 0 : a.track === 'lead' ? -1 : 1) ||
+      a.midi - b.midi,
+  );
+
+  return { notes: merged, dedupedCount };
+}
+
 function writeVarLen(out: number[], value: number): void {
   let v = Math.max(0, Math.floor(value));
   const bytes = [v & 0x7f];
@@ -313,32 +424,77 @@ function writeVarLen(out: number[], value: number): void {
   out.push(...bytes);
 }
 
-/** Encodes a clean SMF Type-0 `.mid` binary Blob with tempo, note events & pitch bends. */
-export function encodeStandardMidiFile(notes: MidiNoteEvent[], bpm: number, rangeStart = 0): Blob {
-  const tpq = 480;
-  const safeBpm = clamp(bpm || 120, 40, 240);
-  const mpqn = Math.round(60_000_000 / safeBpm);
-  const ticksPerSec = (tpq * safeBpm) / 60;
+function pushUint32BE(out: number[], val: number): void {
+  out.push(
+    (val >> 24) & 0xff,
+    (val >> 16) & 0xff,
+    (val >> 8) & 0xff,
+    val & 0xff,
+  );
+}
 
-  interface RawMidiMsg {
-    tick: number;
-    order: number;
-    bytes: number[];
-  }
-  const msgs: RawMidiMsg[] = [
-    // Set Tempo meta event at tick 0
-    {
+function wrapMtrkChunk(trackData: number[]): number[] {
+  const chunk = [0x4d, 0x54, 0x72, 0x6b]; // "MTrk"
+  pushUint32BE(chunk, trackData.length);
+  chunk.push(...trackData);
+  return chunk;
+}
+
+interface RawMidiMsg {
+  tick: number;
+  order: number;
+  bytes: number[];
+}
+
+function buildNoteTrackBytes(
+  notes: MidiNoteEvent[],
+  ticksPerSec: number,
+  rangeStart: number,
+  options: {
+    includeTempoMpqn?: number;
+    trackName?: string;
+    programNumber?: number;
+    baseChannel?: number;
+  } = {},
+): number[] {
+  const baseChannel = options.baseChannel ?? 0;
+  const msgs: RawMidiMsg[] = [];
+
+  if (options.includeTempoMpqn !== undefined) {
+    const mpqn = options.includeTempoMpqn;
+    msgs.push({
       tick: 0,
       order: 0,
       bytes: [0xff, 0x51, 0x03, (mpqn >> 16) & 0xff, (mpqn >> 8) & 0xff, mpqn & 0xff],
-    },
-  ];
+    });
+  }
 
-  const events = notes.map(n => {
-    const startTick = Math.max(0, Math.round((n.start - rangeStart) * ticksPerSec));
-    const endTick = startTick + Math.max(1, Math.round(n.duration * ticksPerSec));
-    return { n, startTick, endTick, pitch: clamp(Math.round(n.midi), 0, 127) };
-  }).sort((a, b) => a.startTick - b.startTick);
+  if (options.trackName) {
+    const ascii: number[] = [];
+    for (let i = 0; i < options.trackName.length; i++) {
+      ascii.push(options.trackName.charCodeAt(i) & 0x7f);
+    }
+    const nameBytes = [0xff, 0x03];
+    writeVarLen(nameBytes, ascii.length);
+    nameBytes.push(...ascii);
+    msgs.push({ tick: 0, order: 0, bytes: nameBytes });
+  }
+
+  if (options.programNumber !== undefined) {
+    msgs.push({
+      tick: 0,
+      order: 0,
+      bytes: [0xc0 | baseChannel, options.programNumber & 0x7f],
+    });
+  }
+
+  const events = notes
+    .map((n) => {
+      const startTick = Math.max(0, Math.round((n.start - rangeStart) * ticksPerSec));
+      const endTick = startTick + Math.max(1, Math.round(n.duration * ticksPerSec));
+      return { n, startTick, endTick, pitch: clamp(Math.round(n.midi), 0, 127) };
+    })
+    .sort((a, b) => a.startTick - b.startTick);
 
   // Quantization can move the next attack inside the previous note.
   const nextAttack = new Map<number, number>();
@@ -348,18 +504,31 @@ export function encodeStandardMidiFile(notes: MidiNoteEvent[], bpm: number, rang
     nextAttack.set(event.pitch, event.startTick);
   }
 
-  // Channel 0 carries straight notes. Reserve channel 9 for GM percussion.
+  // Base channel carries straight notes. Reserve channel 9 for GM percussion.
   const availableAt = Array<number>(16).fill(0);
   for (const { n, pitch, startTick, endTick } of events) {
     if (endTick <= startTick) continue;
     const vel = clamp(Math.round(n.velocity), 1, 127);
-    let channel = 0;
+    let channel = baseChannel;
     if (n.bendSemitones > 0 && endTick - startTick > 1) {
-      const free = availableAt.findIndex((tick, i) => i !== 0 && i !== 9 && tick <= startTick);
-      if (free > 0) channel = free;
+      const free = availableAt.findIndex(
+        (tick, i) =>
+          i !== baseChannel &&
+          i !== 9 &&
+          (options.programNumber === undefined || i >= 2) &&
+          tick <= startTick,
+      );
+      if (free >= 0) channel = free;
     }
-    if (channel > 0) {
+    if (channel !== baseChannel) {
       availableAt[channel] = endTick;
+      if (options.programNumber !== undefined) {
+        msgs.push({
+          tick: startTick,
+          order: 2,
+          bytes: [0xc0 | channel, options.programNumber & 0x7f],
+        });
+      }
       const bendTick = startTick + Math.max(1, Math.floor((endTick - startTick) * 0.35));
       const val = n.bendSemitones >= 2 ? 16383 : 12288;
       msgs.push({
@@ -385,7 +554,74 @@ export function encodeStandardMidiFile(notes: MidiNoteEvent[], bpm: number, rang
   }
   // End of Track
   trackData.push(0x00, 0xff, 0x2f, 0x00);
+  return trackData;
+}
 
+/**
+ * Encodes `.mid` binary Blob with tempo, note events & pitch bends.
+ * Produces SMF Type-0 (1 track) for single-track notes and SMF Type-1 (Conductor + Lead + Rhythm)
+ * when both `lead` and `rhythm` tracks are present.
+ */
+export function encodeStandardMidiFile(
+  notes: MidiNoteEvent[],
+  bpm: number,
+  rangeStart = 0,
+  trackLabels?: MidiDualTrackLabels,
+): Blob {
+  const tpq = 480;
+  const safeBpm = clamp(bpm || 120, 40, 240);
+  const mpqn = Math.round(60_000_000 / safeBpm);
+  const ticksPerSec = (tpq * safeBpm) / 60;
+
+  const leadNotes = notes.filter((n) => n.track === 'lead');
+  const rhythmNotes = notes.filter((n) => n.track === 'rhythm');
+
+  if (leadNotes.length > 0 && rhythmNotes.length > 0) {
+    const conductorData = [
+      0x00,
+      0xff,
+      0x51,
+      0x03,
+      (mpqn >> 16) & 0xff,
+      (mpqn >> 8) & 0xff,
+      mpqn & 0xff,
+      0x00,
+      0xff,
+      0x2f,
+      0x00,
+    ];
+    const leadData = buildNoteTrackBytes(leadNotes, ticksPerSec, rangeStart, {
+      trackName: trackLabels?.lead ?? 'Lead Guitar',
+      programNumber: 29,
+      baseChannel: 0,
+    });
+    const rhythmData = buildNoteTrackBytes(rhythmNotes, ticksPerSec, rangeStart, {
+      trackName: trackLabels?.rhythm ?? 'Rhythm Guitar',
+      programNumber: 27,
+      baseChannel: 1,
+    });
+
+    const header = [
+      0x4d, 0x54, 0x68, 0x64,
+      0x00, 0x00, 0x00, 0x06,
+      0x00, 0x01, // Format 1
+      0x00, 0x03, // 3 tracks (tempo + lead + rhythm)
+      (tpq >> 8) & 0xff,
+      tpq & 0xff,
+    ];
+    const payload = new Uint8Array([
+      ...header,
+      ...wrapMtrkChunk(conductorData),
+      ...wrapMtrkChunk(leadData),
+      ...wrapMtrkChunk(rhythmData),
+    ]);
+    return new Blob([payload], { type: 'audio/midi' });
+  }
+
+  const singleTrackData = buildNoteTrackBytes(notes, ticksPerSec, rangeStart, {
+    includeTempoMpqn: mpqn,
+    baseChannel: 0,
+  });
   const header = [
     0x4d, 0x54, 0x68, 0x64, // "MThd"
     0x00, 0x00, 0x00, 0x06, // header len = 6
@@ -393,16 +629,11 @@ export function encodeStandardMidiFile(notes: MidiNoteEvent[], bpm: number, rang
     0x00, 0x01, // 1 track
     (tpq >> 8) & 0xff,
     tpq & 0xff,
-    0x4d, 0x54, 0x72, 0x6b, // "MTrk"
-    (trackData.length >> 24) & 0xff,
-    (trackData.length >> 16) & 0xff,
-    (trackData.length >> 8) & 0xff,
-    trackData.length & 0xff,
   ];
-
-  const payload = new Uint8Array(header.length + trackData.length);
+  const mtrk = wrapMtrkChunk(singleTrackData);
+  const payload = new Uint8Array(header.length + mtrk.length);
   payload.set(header, 0);
-  payload.set(trackData, header.length);
+  payload.set(mtrk, header.length);
   return new Blob([payload], { type: 'audio/midi' });
 }
 
@@ -411,8 +642,9 @@ export function downloadMidiFile(
   bpm: number,
   trackTitle: string,
   rangeStart = 0,
+  trackLabels?: MidiDualTrackLabels,
 ): void {
-  const blob = encodeStandardMidiFile(notes, bpm, rangeStart);
+  const blob = encodeStandardMidiFile(notes, bpm, rangeStart, trackLabels);
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   const safeTitle = (trackTitle || 'earlab-track')
