@@ -106,6 +106,72 @@ function sliderToZoom(val: number): number {
   return Math.pow(MAX_ZOOM, clamp(val, 0, 100) / 100);
 }
 
+const ChordLaneBlocks = memo(function ChordLaneBlocks({
+  chords,
+  safeDur,
+  zoom,
+  chordDisplay,
+  activeChordId,
+  onSelectChord,
+}: {
+  chords: ChordSegment[];
+  safeDur: number;
+  zoom: number;
+  chordDisplay: ChordDisplayMode;
+  activeChordId: string | null;
+  onSelectChord: (seg: ChordSegment, label: string) => void;
+}) {
+  return (
+    <>
+      {chords.map((seg) => {
+        const spanFrac = (seg.end - seg.start) / safeDur;
+        if (spanFrac * zoom < 0.002) return null;
+
+        const leftPct = (seg.start / safeDur) * 100;
+        const widthPct = spanFrac * 100;
+        const isPlayingHere = seg.id === activeChordId;
+        const label = formatChordDisplay(seg, chordDisplay);
+        const altDsp = seg.dspCandidate
+          ? chordDisplay === 'simple'
+            ? seg.dspCandidate.simpleLabel
+            : seg.dspCandidate.label
+          : '';
+
+        return (
+          <button
+            key={seg.id}
+            type="button"
+            onClick={() => onSelectChord(seg, label)}
+            style={{
+              left: `calc(${leftPct}% + 2px)`,
+              width: `calc(${widthPct}% - 4px)`,
+            }}
+            title={
+              !seg.agree && seg.dspCandidate
+                ? `${label} (DSP suggests ${altDsp}) — click to inspect`
+                : `${label} (${formatTime(seg.start)}) — click to inspect/edit`
+            }
+            className={`absolute top-1 bottom-1 px-1.5 rounded-md border flex items-center justify-between text-[11px] font-mono font-semibold overflow-hidden cursor-pointer ${
+              isPlayingHere
+                ? 'bg-violet-500/20 border-violet-400 text-[var(--text-primary)]'
+                : !seg.agree
+                  ? 'bg-amber-500/[0.07] border-dashed border-amber-400/70 text-[var(--text-primary)] hover:border-amber-300'
+                  : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-violet-400/60'
+            }`}
+          >
+            <span className="truncate">{label}</span>
+            {!seg.agree && (
+              <span className="ml-1 shrink-0 px-1 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300">
+                ~
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </>
+  );
+});
+
 export const WaveformCanvas = memo(function WaveformCanvas({
   peaks,
   duration,
@@ -145,6 +211,8 @@ export const WaveformCanvas = memo(function WaveformCanvas({
   onUpdateLoop,
 }: WaveformCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const chordLaneTrackRef = useRef<HTMLDivElement | null>(null);
+  const chordPlayheadRef = useRef<HTMLDivElement | null>(null);
   const dragModeRef = useRef<'a' | 'b' | 'scrub' | null>(null);
   const liveTimeRef = useRef<number>(currentTime);
   liveTimeRef.current = currentTime;
@@ -184,6 +252,21 @@ export const WaveformCanvas = memo(function WaveformCanvas({
   const reviewCount = useMemo(
     () => (analysis ? analysis.chords.filter((c) => !c.agree).length : 0),
     [analysis],
+  );
+
+  const activeChordId = useMemo(() => {
+    if (!analysis) return null;
+    const idx = findChordIndexAtTime(analysis.chords, currentTime);
+    return idx >= 0 ? analysis.chords[idx].id : null;
+  }, [analysis, currentTime]);
+
+  const handleSelectChord = useCallback(
+    (seg: ChordSegment, label: string) => {
+      onSeek(seg.start);
+      setInspectingChordId(seg.id);
+      setCustomChordInput(label);
+    },
+    [onSeek],
   );
 
   // Cache CSS theme variables once on mount (never read getComputedStyle in 60fps draw loop)
@@ -303,6 +386,20 @@ export const WaveformCanvas = memo(function WaveformCanvas({
           ? clamp(activeTime - winDur / 2, 0, maxStart)
           : clamp(viewStart, 0, maxStart);
     const end = start + winDur;
+
+    // Synchronize Attached Chord Lane & its playhead at 60fps via GPU transform
+    if (chordLaneTrackRef.current) {
+      chordLaneTrackRef.current.style.transform = `translate3d(${-(start / safeDur) * 100}%, 0, 0)`;
+    }
+    if (chordPlayheadRef.current) {
+      if (duration > 0 && activeTime >= start && activeTime <= end) {
+        const px = ((activeTime - start) / winDur) * w;
+        chordPlayheadRef.current.style.opacity = '1';
+        chordPlayheadRef.current.style.transform = `translate3d(${px}px, 0, 0)`;
+      } else {
+        chordPlayheadRef.current.style.opacity = '0';
+      }
+    }
 
     const waveTop = RULER_HEIGHT + 6;
     const waveH = h - waveTop - 10;
@@ -1017,65 +1114,31 @@ export const WaveformCanvas = memo(function WaveformCanvas({
           </div>
         )}
 
-        {/* Attached Chord Lane synced 1:1 with zoom/pan */}
+        {/* Attached Chord Lane synced at 60fps via GPU translate3d */}
         {analysis && showChordLane && (
           <div className="relative h-11 border-t border-[var(--border-subtle)] bg-[#0e1420] rounded-b-lg overflow-hidden">
-            {analysis.chords.map((seg) => {
-              if (seg.end < windowRange.start || seg.start > windowRange.end) return null;
-              const leftPct = Math.max(
-                0,
-                ((seg.start - windowRange.start) / windowRange.winDur) * 100,
-              );
-              const rightPct = Math.min(
-                100,
-                ((seg.end - windowRange.start) / windowRange.winDur) * 100,
-              );
-              const widthPct = rightPct - leftPct;
-              if (widthPct < 1.0) return null;
-
-              const isPlayingHere = currentTime >= seg.start && currentTime < seg.end;
-              const label = formatChordDisplay(seg, chordDisplay);
-              const altDsp = seg.dspCandidate
-                ? chordDisplay === 'simple'
-                  ? seg.dspCandidate.simpleLabel
-                  : seg.dspCandidate.label
-                : '';
-
-              return (
-                <button
-                  key={seg.id}
-                  type="button"
-                  onClick={() => {
-                    onSeek(seg.start);
-                    setInspectingChordId(seg.id);
-                    setCustomChordInput(label);
-                  }}
-                  style={{
-                    left: `calc(${leftPct}% + 2px)`,
-                    width: `calc(${widthPct}% - 4px)`,
-                  }}
-                  title={
-                    !seg.agree && seg.dspCandidate
-                      ? `${label} (DSP suggests ${altDsp}) — click to inspect`
-                      : `${label} (${formatTime(seg.start)}) — click to inspect/edit`
-                  }
-                  className={`absolute top-1 bottom-1 px-1.5 rounded-md border flex items-center justify-between text-[11px] font-mono font-semibold overflow-hidden cursor-pointer transition ${
-                    isPlayingHere
-                      ? 'bg-violet-500/20 border-violet-400 text-[var(--text-primary)]'
-                      : !seg.agree
-                        ? 'bg-amber-500/[0.07] border-dashed border-amber-400/70 text-[var(--text-primary)] hover:border-amber-300'
-                        : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-violet-400/60'
-                  }`}
-                >
-                  <span className="truncate">{label}</span>
-                  {!seg.agree && (
-                    <span className="ml-1 shrink-0 px-1 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300">
-                      ~
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+            <div
+              ref={chordLaneTrackRef}
+              className="relative h-full will-change-transform"
+              style={{
+                width: `${zoom * 100}%`,
+                transform: `translate3d(${-(windowRange.start / windowRange.safeDur) * 100}%, 0, 0)`,
+              }}
+            >
+              <ChordLaneBlocks
+                chords={analysis.chords}
+                safeDur={windowRange.safeDur}
+                zoom={zoom}
+                chordDisplay={chordDisplay}
+                activeChordId={activeChordId}
+                onSelectChord={handleSelectChord}
+              />
+            </div>
+            <div
+              ref={chordPlayheadRef}
+              className="pointer-events-none absolute top-0 bottom-0 left-0 w-0.5 bg-slate-100/80 will-change-transform"
+              style={{ opacity: 0 }}
+            />
           </div>
         )}
 
