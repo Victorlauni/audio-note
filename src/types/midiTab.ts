@@ -1,4 +1,10 @@
-export type MidiTabSource = 'guitar' | 'bass' | 'piano' | 'full';
+export type MidiTabSource =
+  | 'guitar'
+  | 'guitar-sub-a'
+  | 'guitar-sub-b'
+  | 'bass'
+  | 'piano'
+  | 'full';
 export type MidiTabScope = 'loop' | 'full';
 export type MidiPitchRangePreset = 'guitar' | 'bass' | 'full';
 export type GuitarTuningId = 'standard' | 'dropd' | 'eb' | 'dadgad';

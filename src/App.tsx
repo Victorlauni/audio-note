@@ -6,6 +6,7 @@ import {
   AnalysisRunner,
 } from './audio/analysisRunner';
 import { sanitizeEqSettings, type EqSettings } from './audio/eqPresets';
+import { GuitarSplitRunner } from './audio/guitarSplitRunner';
 import { MidiTabCancelledError, MidiTabRunner } from './audio/midiTabRunner';
 import { mixStemsIntoBaseBuffer, stemRangeCovers } from './audio/stemMixer';
 import {
@@ -20,7 +21,7 @@ import {
   extractWaveformPeaks,
   generateFallbackPeaks,
 } from './audio/waveform';
-import { downloadStemWav } from './audio/wavExport';
+import { downloadNamedAudioWav, downloadStemWav } from './audio/wavExport';
 import { ChordsBeatsPanel } from './components/ChordsBeatsPanel';
 import { EqFilterPanel } from './components/EqFilterPanel';
 import { GlobalMemoPanel } from './components/GlobalMemoPanel';
@@ -94,9 +95,16 @@ import {
   type SongMemo,
 } from './types/project';
 import {
+  createDefaultGuitarSplitState,
   createDefaultStemMixerState,
+  getEffectiveGuitarSubGains,
   getEffectiveStemGains,
+  getGuitarSplitLabels,
   isUnityStemMix,
+  serializeGuitarSplitParams,
+  type ComputedGuitarSplit,
+  type GuitarPanAnalysis,
+  type GuitarSubStemId,
   type StemId,
   type StemMixerState,
   type StemModelPrecision,
@@ -156,6 +164,9 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const engineRef = useRef<HtmlMediaAudioEngine | null>(null);
   const stemsRunnerRef = useRef<StemsRunner | null>(null);
+  const guitarSplitRunnerRef = useRef<GuitarSplitRunner | null>(null);
+  const guitarSplitDebounceRef = useRef<number | null>(null);
+  const guitarSplitSeqRef = useRef(0);
   const analysisRunnerRef = useRef<AnalysisRunner | null>(null);
   const midiTabRunnerRef = useRef<MidiTabRunner | null>(null);
   const midiMediaVersionRef = useRef(0);
@@ -213,6 +224,9 @@ export default function App() {
   const [stemProgress, setStemProgress] = useState<StemSeparationProgress | null>(null);
   const [stemError, setStemError] = useState<string | null>(null);
   const [waveformSource, setWaveformSource] = useState<WaveformSource>('full');
+  const [guitarPanAnalysis, setGuitarPanAnalysis] = useState<GuitarPanAnalysis | null>(null);
+  const [guitarSubStems, setGuitarSubStems] = useState<ComputedGuitarSplit | null>(null);
+  const [isSplittingGuitar, setIsSplittingGuitar] = useState(false);
 
   // Auto Chords & Beats analysis state
   const [projectAnalysis, setProjectAnalysis] = useState<StoredProjectAnalysis | null>(
@@ -239,7 +253,17 @@ export default function App() {
   const [isMidiTabOpen, setIsMidiTabOpen] = useState(false);
   const [projectMidiTab, setProjectMidiTab] = useState<StoredProjectMidiTab | null>(null);
   const [midiSourceChoice, setMidiSourceChoice] = useState<MidiTabSource | null>(null);
-  const midiSource = projectStems ? (midiSourceChoice ?? 'guitar') : 'full';
+  const midiSource = useMemo<MidiTabSource>(() => {
+    if (!projectStems) return 'full';
+    const choice = midiSourceChoice ?? 'guitar';
+    if (
+      (choice === 'guitar-sub-a' || choice === 'guitar-sub-b') &&
+      (!stemMixer.guitarSplit?.enabled || !guitarSubStems)
+    ) {
+      return 'guitar';
+    }
+    return choice;
+  }, [guitarSubStems, midiSourceChoice, projectStems, stemMixer.guitarSplit?.enabled]);
   const [midiRangePreset, setMidiRangePreset] = useState<MidiPitchRangePreset>('guitar');
   const [isMidiAudioReady, setIsMidiAudioReady] = useState(false);
   const [midiProgress, setMidiProgress] = useState<MidiTabProgress | null>(null);
@@ -367,6 +391,14 @@ export default function App() {
       setStemProgress(null);
       setStemError(null);
       setProjectStems(null);
+      guitarSplitSeqRef.current++;
+      if (guitarSplitDebounceRef.current) {
+        window.clearTimeout(guitarSplitDebounceRef.current);
+        guitarSplitDebounceRef.current = null;
+      }
+      setGuitarPanAnalysis(null);
+      setGuitarSubStems(null);
+      setIsSplittingGuitar(false);
       setAnalysisProgress(null);
       setAnalysisError(null);
       setProjectAnalysis(null);
@@ -501,6 +533,8 @@ export default function App() {
     engineRef.current = engine;
     const stemsRunner = new StemsRunner();
     stemsRunnerRef.current = stemsRunner;
+    const guitarSplitRunner = new GuitarSplitRunner();
+    guitarSplitRunnerRef.current = guitarSplitRunner;
     const analysisRunner = new AnalysisRunner();
     analysisRunnerRef.current = analysisRunner;
     const midiTabRunner = new MidiTabRunner();
@@ -550,8 +584,11 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (autosaveTimerRef.current) window.clearTimeout(autosaveTimerRef.current);
       if (mixerThrottleRef.current) window.clearTimeout(mixerThrottleRef.current);
+      if (guitarSplitDebounceRef.current) window.clearTimeout(guitarSplitDebounceRef.current);
       stemsRunner.dispose();
       stemsRunnerRef.current = null;
+      guitarSplitRunner.dispose();
+      guitarSplitRunnerRef.current = null;
       analysisRunner.dispose();
       analysisRunnerRef.current = null;
       midiMediaVersionRef.current++;
@@ -656,6 +693,10 @@ export default function App() {
 
         const defaultMixer = createDefaultStemMixerState();
         setProjectStems(null);
+        guitarSplitSeqRef.current++;
+        setGuitarPanAnalysis(null);
+        setGuitarSubStems(null);
+        setIsSplittingGuitar(false);
         setStemMixer(defaultMixer);
         setAppliedStemMixer(defaultMixer);
         setWaveformSource('full');
@@ -882,6 +923,9 @@ export default function App() {
         if (activeProjectRef.current?.id !== proj.id) return;
 
         await saveProjectStems(separated);
+        guitarSplitSeqRef.current++;
+        setGuitarPanAnalysis(null);
+        setGuitarSubStems(null);
         setProjectStems(separated);
         setStemProgress(null);
 
@@ -947,12 +991,132 @@ export default function App() {
     [projectStems, showToast],
   );
 
+  const handleExportGuitarSubWav = useCallback(
+    (subId: GuitarSubStemId) => {
+      const proj = activeProjectRef.current;
+      if (!proj || !guitarSubStems) return;
+      const gs = stemMixerRef.current.guitarSplit ?? createDefaultGuitarSplitState();
+      const labels = getGuitarSplitLabels(gs.mode, gs.targetPan);
+      const pair = guitarSubStems[subId];
+      const slug = subId === 'subA' ? labels.aSlug : labels.bSlug;
+      const name = subId === 'subA' ? labels.aName : labels.bName;
+      downloadNamedAudioWav(slug, proj.title, pair[0], pair[1], guitarSubStems.sampleRate);
+      showToast(`Exported ${name} as 16-bit WAV`);
+    },
+    [guitarSubStems, showToast],
+  );
+
+  // Analyze guitar stem stereo panning whenever stems load or change
+  useEffect(() => {
+    const runner = guitarSplitRunnerRef.current;
+    if (!projectStems || !runner) {
+      setGuitarPanAnalysis(null);
+      return;
+    }
+    const [guitarL, guitarR] = projectStems.stems.guitar;
+    if (!guitarL.length || !guitarR.length) {
+      setGuitarPanAnalysis(null);
+      return;
+    }
+    let cancelled = false;
+    void runner
+      .analyzePan(guitarL, guitarR, projectStems.sampleRate)
+      .then((analysis) => {
+        if (!cancelled) {
+          setGuitarPanAnalysis(analysis);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setGuitarPanAnalysis(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [projectStems]);
+
+  // Compute sub-tracks A & B in background worker whenever split params change (not M/S/Volume!)
+  const activeGuitarSplit = stemMixer.guitarSplit;
+  const guitarSplitEnabled = Boolean(activeGuitarSplit?.enabled);
+  const guitarSplitParamsKey = useMemo(
+    () => (activeGuitarSplit ? serializeGuitarSplitParams(activeGuitarSplit) : ''),
+    [activeGuitarSplit],
+  );
+  const activeGuitarSplitParamsRef = useRef(activeGuitarSplit);
+  activeGuitarSplitParamsRef.current = activeGuitarSplit;
+  const guitarSubStemsRef = useRef(guitarSubStems);
+  guitarSubStemsRef.current = guitarSubStems;
+
+  useEffect(() => {
+    if (guitarSplitDebounceRef.current) {
+      window.clearTimeout(guitarSplitDebounceRef.current);
+      guitarSplitDebounceRef.current = null;
+    }
+
+    if (!projectStems || !guitarSplitEnabled || !activeGuitarSplitParamsRef.current) {
+      guitarSplitSeqRef.current++;
+      setIsSplittingGuitar(false);
+      if (guitarSubStemsRef.current) {
+        setGuitarSubStems(null);
+        void engineRef.current?.setGuitarSubStems(null, stemMixerRef.current);
+      }
+      return;
+    }
+
+    const currentSub = guitarSubStemsRef.current;
+    if (
+      currentSub &&
+      currentSub.paramsKey === guitarSplitParamsKey &&
+      currentSub.lengthSamples === projectStems.lengthSamples &&
+      currentSub.sampleRate === projectStems.sampleRate
+    ) {
+      return;
+    }
+
+    const runner = guitarSplitRunnerRef.current;
+    if (!runner) return;
+
+    const seq = ++guitarSplitSeqRef.current;
+    const paramsSnapshot = { ...activeGuitarSplitParamsRef.current };
+    const [guitarL, guitarR] = projectStems.stems.guitar;
+    const sampleRate = projectStems.sampleRate;
+
+    guitarSplitDebounceRef.current = window.setTimeout(() => {
+      guitarSplitDebounceRef.current = null;
+      setIsSplittingGuitar(true);
+      void runner
+        .splitGuitar(guitarL, guitarR, sampleRate, paramsSnapshot)
+        .then(async (computed) => {
+          if (guitarSplitSeqRef.current !== seq) return;
+          setGuitarSubStems(computed);
+          setIsSplittingGuitar(false);
+          await engineRef.current?.setGuitarSubStems(computed, stemMixerRef.current);
+        })
+        .catch(() => {
+          if (guitarSplitSeqRef.current !== seq) return;
+          setIsSplittingGuitar(false);
+        });
+    }, 150);
+
+    return () => {
+      if (guitarSplitDebounceRef.current) {
+        window.clearTimeout(guitarSplitDebounceRef.current);
+        guitarSplitDebounceRef.current = null;
+      }
+    };
+  }, [guitarSplitEnabled, guitarSplitParamsKey, projectStems]);
+
   const handleRemoveProjectStems = useCallback(async () => {
     const proj = activeProjectRef.current;
     if (!proj) return;
     await deleteProjectStems(proj.id);
     const defaultMixer = createDefaultStemMixerState();
+    guitarSplitSeqRef.current++;
     setProjectStems(null);
+    setGuitarPanAnalysis(null);
+    setGuitarSubStems(null);
+    setIsSplittingGuitar(false);
     setStemMixer(defaultMixer);
     setAppliedStemMixer(defaultMixer);
     setWaveformSource('full');
@@ -1212,14 +1376,40 @@ export default function App() {
       setMidiProgress({ phase: 'transcribing', message: 'Preparing audio…', progress: 0 });
 
       try {
-        const [left, right] = stems
-          ? mixStemsIntoBaseBuffer(
+        let left = pcm.left;
+        let right = pcm.right;
+        if (stems) {
+          if (
+            (midiSource === 'guitar-sub-a' || midiSource === 'guitar-sub-b') &&
+            guitarSubStems
+          ) {
+            const [ml, mr] = mixStemsIntoBaseBuffer(
               [pcm.left, pcm.right],
               stems,
-              { guitar: 0, bass: 0, drums: 0, vocals: 0, piano: 0, other: 0, [midiSource]: 1 },
+              { guitar: 0, bass: 0, drums: 0, vocals: 0, piano: 0, other: 0 },
               pcm.sampleRate,
-            )
-          : [pcm.left, pcm.right];
+              {
+                subA: guitarSubStems.subA,
+                subB: guitarSubStems.subB,
+                gainA: midiSource === 'guitar-sub-a' ? 1 : 0,
+                gainB: midiSource === 'guitar-sub-b' ? 1 : 0,
+              },
+            );
+            left = ml;
+            right = mr;
+          } else {
+            const stemKey: StemId =
+              midiSource === 'bass' || midiSource === 'piano' ? midiSource : 'guitar';
+            const [ml, mr] = mixStemsIntoBaseBuffer(
+              [pcm.left, pcm.right],
+              stems,
+              { guitar: 0, bass: 0, drums: 0, vocals: 0, piano: 0, other: 0, [stemKey]: 1 },
+              pcm.sampleRate,
+            );
+            left = ml;
+            right = mr;
+          }
+        }
         const result = await runner.transcribeAudio({
           projectId: project.id,
           scope,
@@ -1254,7 +1444,15 @@ export default function App() {
         void refreshCachedModels();
       }
     },
-    [isMidiAudioReady, midiRangePreset, midiSource, projectStems, refreshCachedModels, showToast],
+    [
+      guitarSubStems,
+      isMidiAudioReady,
+      midiRangePreset,
+      midiSource,
+      projectStems,
+      refreshCachedModels,
+      showToast,
+    ],
   );
 
   const handleUpdateMidiNotes = useCallback((notes: MidiNoteEvent[]) => {
@@ -1310,7 +1508,9 @@ export default function App() {
 
     // waveformSource === 'active'
     const gains = getEffectiveStemGains(appliedStemMixer);
-    if (isUnityStemMix(gains)) {
+    const subGains = getEffectiveGuitarSubGains(appliedStemMixer);
+    const canApplySubSplit = Boolean(subGains && guitarSubStems);
+    if (isUnityStemMix(gains, canApplySubSplit ? appliedStemMixer : undefined)) {
       return activeProject.peaks;
     }
     const pcm = engineRef.current?.getOriginalPcm();
@@ -1321,9 +1521,17 @@ export default function App() {
       projectStems,
       gains,
       pcm.sampleRate,
+      canApplySubSplit && subGains && guitarSubStems
+        ? {
+            subA: guitarSubStems.subA,
+            subB: guitarSubStems.subB,
+            gainA: subGains.subA,
+            gainB: subGains.subB,
+          }
+        : null,
     );
     return downsampleChannelData([mixedL, mixedR], DEFAULT_BAR_COUNT);
-  }, [activeProject, appliedStemMixer, duration, projectStems, waveformSource]);
+  }, [activeProject, appliedStemMixer, duration, guitarSubStems, projectStems, waveformSource]);
 
   const handleMemoChange = useCallback(
     (nextMemo: SongMemo) => {
@@ -1431,7 +1639,11 @@ export default function App() {
       setTotalStorageBytes(mediaBytes + stemBytes);
 
       if (wasActive) {
+        guitarSplitSeqRef.current++;
         setProjectStems(null);
+        setGuitarPanAnalysis(null);
+        setGuitarSubStems(null);
+        setIsSplittingGuitar(false);
         setProjectAnalysis(null);
         setWaveformSource('full');
         setIsStemsOpen(false);
@@ -1468,7 +1680,11 @@ export default function App() {
     await clearAllData();
     setProjects([]);
     setTotalStorageBytes(0);
+    guitarSplitSeqRef.current++;
     setProjectStems(null);
+    setGuitarPanAnalysis(null);
+    setGuitarSubStems(null);
+    setIsSplittingGuitar(false);
     setProjectAnalysis(null);
     setWaveformSource('full');
     setStemProgress(null);
@@ -1619,6 +1835,18 @@ export default function App() {
       engineRef.current?.subscribeTime(listener) ?? (() => {}),
     [],
   );
+  const guitarSplitSources = useMemo(() => {
+    const gs = stemMixer.guitarSplit;
+    if (!projectStems || !gs?.enabled) return null;
+    const labels = getGuitarSplitLabels(gs.mode, gs.targetPan);
+    return {
+      enabled: true,
+      ready: Boolean(guitarSubStems),
+      aLabel: labels.aName,
+      bLabel: labels.bName,
+    };
+  }, [guitarSubStems, projectStems, stemMixer.guitarSplit]);
+
   const handleToggleEq = useCallback(() => setIsEqOpen((v) => !v), []);
   const handleToggleStems = useCallback(() => setIsStemsOpen((v) => !v), []);
   const handleToggleAnalysis = useCallback(() => setIsAnalysisOpen((v) => !v), []);
@@ -1995,6 +2223,7 @@ export default function App() {
                   source={midiSource}
                   rangePreset={midiRangePreset}
                   stems={projectStems}
+                  guitarSplitSources={guitarSplitSources}
                   isAudioReady={isMidiAudioReady}
                   cachedModel={cachedBasicPitch}
                   webGpuSupport={webGpuSupport}
@@ -2033,11 +2262,15 @@ export default function App() {
                   currentTime={currentTime}
                   loop={activeProject.loop}
                   isWasmAudioReady={stretchMode === 'wasm' && hasMediaBlob}
+                  guitarPanAnalysis={guitarPanAnalysis}
+                  guitarSubStems={guitarSubStems}
+                  isSplittingGuitar={isSplittingGuitar}
                   onChangePrecision={handleChangeStemPrecision}
                   onSeparate={handleSeparateStemsClick}
                   onCancel={handleCancelStems}
                   onChangeMixer={handleStemMixerChange}
                   onExportStem={handleExportStemWav}
+                  onExportGuitarSubStem={handleExportGuitarSubWav}
                   onRemoveStems={handleRemoveProjectStemsClick}
                   onClearOpfsModel={handleClearOpfsModelsClick}
                 />

@@ -73,9 +73,9 @@ export function encodeStereoWav16(
   return new Blob([buffer], { type: 'audio/wav' });
 }
 
-/** Triggers a browser download for a separated stem WAV file. */
-export function downloadStemWav(
-  stemId: StemId,
+/** Triggers a browser download for a named stereo buffer as a 16-bit WAV file. */
+export function downloadNamedAudioWav(
+  slug: string,
   trackTitle: string,
   left: Float32Array | Int16Array,
   right: Float32Array | Int16Array,
@@ -88,12 +88,22 @@ export function downloadStemWav(
     .replace(/[^a-z0-9-_]+/gi, '-')
     .replace(/^-|-$/g, '')
     .toLowerCase();
-  const stemSlug = STEM_DESCRIPTORS[stemId].id;
 
   anchor.href = url;
-  anchor.download = `${safeTitle}-${stemSlug}.wav`;
+  anchor.download = `${safeTitle}-${slug}.wav`;
   document.body.appendChild(anchor);
   anchor.click();
   document.body.removeChild(anchor);
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Triggers a browser download for a separated stem WAV file. */
+export function downloadStemWav(
+  stemId: StemId,
+  trackTitle: string,
+  left: Float32Array | Int16Array,
+  right: Float32Array | Int16Array,
+  sampleRate: number,
+): void {
+  downloadNamedAudioWav(STEM_DESCRIPTORS[stemId].id, trackTitle, left, right, sampleRate);
 }

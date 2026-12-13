@@ -47,11 +47,19 @@ import type { LoopRegion } from '../types/project';
 import type { StoredProjectStems } from '../types/stems';
 import { clamp, formatBytes, formatTime } from '../utils/time';
 
+interface MidiTabSourceSplitInfo {
+  enabled: boolean;
+  ready: boolean;
+  aLabel: string;
+  bLabel: string;
+}
+
 interface MidiTabPanelProps {
   midiTab: StoredProjectMidiTab | null;
   source: MidiTabSource;
   rangePreset: MidiPitchRangePreset;
   stems: Pick<StoredProjectStems, 'scope' | 'rangeStart' | 'rangeEnd'> | null;
+  guitarSplitSources?: MidiTabSourceSplitInfo | null;
   isAudioReady: boolean;
   cachedModel: CachedBasicPitchInfo;
   webGpuSupport: WebGpuSupportInfo;
@@ -107,6 +115,7 @@ export const MidiTabPanel = memo(function MidiTabPanel({
   source,
   rangePreset,
   stems,
+  guitarSplitSources,
   isAudioReady,
   cachedModel,
   webGpuSupport,
@@ -406,13 +415,29 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             <div className="inline-flex flex-wrap rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)] p-0.5 gap-0.5">
               {(
                 [
-                  ['guitar', 'Guitar Stem ★', true],
-                  ['bass', 'Bass Stem', true],
-                  ['piano', 'Piano Stem', true],
-                  ['full', 'Full Mix', false],
+                  ['guitar', 'Guitar Stem ★', true, false],
+                  ...(guitarSplitSources?.enabled
+                    ? [
+                        [
+                          'guitar-sub-a',
+                          guitarSplitSources.aLabel,
+                          true,
+                          !guitarSplitSources.ready,
+                        ] as const,
+                        [
+                          'guitar-sub-b',
+                          guitarSplitSources.bLabel,
+                          true,
+                          !guitarSplitSources.ready,
+                        ] as const,
+                      ]
+                    : []),
+                  ['bass', 'Bass Stem', true, false],
+                  ['piano', 'Piano Stem', true, false],
+                  ['full', 'Full Mix', false, false],
                 ] as const
-              ).map(([srcKey, label, needsStems]) => {
-                const disabled = needsStems && !stems;
+              ).map(([srcKey, label, needsStems, splitPending]) => {
+                const disabled = (needsStems && !stems) || splitPending;
                 const selected = source === srcKey;
                 return (
                   <button
@@ -421,13 +446,19 @@ export const MidiTabPanel = memo(function MidiTabPanel({
                     disabled={disabled}
                     onClick={() => onChangeSource(srcKey)}
                     title={
-                      disabled
+                      !stems && needsStems
                         ? 'Separate AI Stems first for isolated guitar/bass/piano transcription'
-                        : `Transcribe using ${label}`
+                        : splitPending
+                          ? 'Computing split guitar sub-tracks…'
+                          : `Transcribe using ${label}`
                     }
                     className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                       selected
-                        ? 'bg-emerald-400 text-slate-950 font-semibold'
+                        ? srcKey === 'guitar-sub-a'
+                          ? 'bg-amber-400 text-slate-950 font-semibold'
+                          : srcKey === 'guitar-sub-b'
+                            ? 'bg-sky-400 text-slate-950 font-semibold'
+                            : 'bg-emerald-400 text-slate-950 font-semibold'
                         : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                     }`}
                   >
@@ -684,7 +715,12 @@ export const MidiTabPanel = memo(function MidiTabPanel({
             </span>
             <span className="font-mono">
               {visibleNotes.length} / {midiTab.notes.length} notes ·{' '}
-              {midiTab.source.toUpperCase()} · {midiTab.backend.toUpperCase()}
+              {midiTab.source === 'guitar-sub-a'
+                ? 'GUITAR SUB-A'
+                : midiTab.source === 'guitar-sub-b'
+                  ? 'GUITAR SUB-B'
+                  : midiTab.source.toUpperCase()}{' '}
+              · {midiTab.backend.toUpperCase()}
             </span>
           </div>
           {visibleNotes.length > fretMap.size && (

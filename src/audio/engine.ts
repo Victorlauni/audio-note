@@ -2,8 +2,10 @@ import SignalsmithStretch, { type StretchNode } from 'signalsmith-stretch';
 import type { LoopRegion } from '../types/project';
 import {
   createDefaultStemMixerState,
+  getEffectiveGuitarSubGains,
   getEffectiveStemGains,
   isUnityStemMix,
+  type ComputedGuitarSplit,
   type StemMixerState,
   type StoredProjectStems,
 } from '../types/stems';
@@ -57,7 +59,15 @@ export interface AudioEngineInterface {
   getStretchMode(): StretchMode;
   getMediaElement(): HTMLVideoElement | null;
   getOriginalPcm(): { left: Float32Array; right: Float32Array; sampleRate: number } | null;
-  setStemBuffers(stems: StoredProjectStems | null, mixer?: StemMixerState): Promise<void>;
+  setStemBuffers(
+    stems: StoredProjectStems | null,
+    mixer?: StemMixerState,
+    guitarSubStems?: ComputedGuitarSplit | null,
+  ): Promise<void>;
+  setGuitarSubStems(
+    subStems: ComputedGuitarSplit | null,
+    mixer?: StemMixerState,
+  ): Promise<void>;
   applyStemMixer(mixer: StemMixerState): Promise<void>;
   subscribeTime(listener: (time: number) => void): () => void;
   destroy(): void;
@@ -91,6 +101,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   private originalChannels: [Float32Array, Float32Array] | null = null;
   private decodedSampleRate = 44100;
   private activeStems: StoredProjectStems | null = null;
+  private guitarSubStems: ComputedGuitarSplit | null = null;
   private stemMixer: StemMixerState = createDefaultStemMixerState();
   private usingStemBuffer = false;
   private stemSwapSeq = 0;
@@ -393,6 +404,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
         this.originalChannels = [new Float32Array(ch0), new Float32Array(ch1)];
         this.decodedSampleRate = audioBuffer.sampleRate;
         this.activeStems = null;
+        this.guitarSubStems = null;
         this.stemMixer = createDefaultStemMixerState();
         this.usingStemBuffer = false;
         const decodedPeaks = downsampleChannelData(channels, DEFAULT_BAR_COUNT);
@@ -495,6 +507,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
     this.teardownStretchNode();
     this.originalChannels = null;
     this.activeStems = null;
+    this.guitarSubStems = null;
     this.usingStemBuffer = false;
     this.wasmDuration = 0;
     this.wasmPlaying = false;
@@ -680,12 +693,22 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
   async setStemBuffers(
     stems: StoredProjectStems | null,
     mixer?: StemMixerState,
+    guitarSubStems?: ComputedGuitarSplit | null,
   ): Promise<void> {
     this.activeStems = stems;
+    this.guitarSubStems = guitarSubStems ?? null;
     if (mixer) {
       this.stemMixer = mixer;
     }
     await this.applyStemMixer(this.stemMixer);
+  }
+
+  async setGuitarSubStems(
+    subStems: ComputedGuitarSplit | null,
+    mixer?: StemMixerState,
+  ): Promise<void> {
+    this.guitarSubStems = subStems;
+    await this.applyStemMixer(mixer ?? this.stemMixer);
   }
 
   async applyStemMixer(mixer: StemMixerState): Promise<void> {
@@ -699,12 +722,25 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
     }
 
     const gains = getEffectiveStemGains(mixer);
-    const shouldUseOriginal = !this.activeStems || isUnityStemMix(gains);
+    const subGains = getEffectiveGuitarSubGains(mixer);
+    const canApplySubSplit = Boolean(subGains && this.guitarSubStems);
+    const shouldUseOriginal =
+      !this.activeStems || isUnityStemMix(gains, canApplySubSplit ? mixer : undefined);
     if (shouldUseOriginal && !this.usingStemBuffer) {
       return;
     }
 
     const swapSeq = ++this.stemSwapSeq;
+    const guitarSubOverride =
+      canApplySubSplit && subGains && this.guitarSubStems
+        ? {
+            subA: this.guitarSubStems.subA,
+            subB: this.guitarSubStems.subB,
+            gainA: subGains.subA,
+            gainB: subGains.subB,
+          }
+        : null;
+
     const [bufL, bufR]: [Float32Array, Float32Array] = shouldUseOriginal
       ? [
           new Float32Array(this.originalChannels[0]),
@@ -715,6 +751,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
           this.activeStems!,
           gains,
           this.decodedSampleRate,
+          guitarSubOverride,
         );
 
     const wasPlaying = this.wasmPlaying;

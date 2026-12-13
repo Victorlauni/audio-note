@@ -15,10 +15,17 @@ export function stemRangeCovers(
     (rangeStart >= stems.rangeStart && rangeEnd <= stems.rangeEnd);
 }
 
+export interface GuitarSubStemMixOverride {
+  subA: [Int16Array, Int16Array];
+  subB: [Int16Array, Int16Array];
+  gainA: number;
+  gainB: number;
+}
+
 /**
  * Produces a stereo `[left, right]` mix buffer ready for `SignalsmithStretch.addBuffers()`.
  *
- * - For `full` scope: sums the 6 stems with `gains` over the entire song.
+ * - For `full` scope: sums the 6 stems (or split guitar sub-tracks when overridden) with `gains` over the entire song.
  * - For `loop` scope: keeps original mix outside `[rangeStart, rangeEnd]` and replaces
  *   the separated region with the stem sum, applying a 20ms boundary crossfade to avoid clicks.
  */
@@ -27,6 +34,7 @@ export function mixStemsIntoBaseBuffer(
   storedStems: StoredProjectStems,
   gains: Record<StemId, number>,
   engineSampleRate: number,
+  guitarSubOverride?: GuitarSubStemMixOverride | null,
 ): [Float32Array, Float32Array] {
   const [origL, origR] = originalChannels;
   const totalLen = origL.length;
@@ -71,11 +79,33 @@ export function mixStemsIntoBaseBuffer(
       ? Math.min(Math.floor(0.02 * engineSampleRate), Math.floor(span / 4))
       : 0;
 
-  const activeStems = STEM_DISPLAY_ORDER.filter((id) => gains[id] > 1e-4).map((id) => ({
-    gain: gains[id] * INT16_TO_FLOAT,
-    left: storedStems.stems[id][0],
-    right: storedStems.stems[id][1],
-  }));
+  const activeStems: Array<{ gain: number; left: Int16Array; right: Int16Array }> = [];
+  for (const id of STEM_DISPLAY_ORDER) {
+    if (id === 'guitar' && guitarSubOverride) {
+      if (guitarSubOverride.gainA > 1e-4) {
+        activeStems.push({
+          gain: guitarSubOverride.gainA * INT16_TO_FLOAT,
+          left: guitarSubOverride.subA[0],
+          right: guitarSubOverride.subA[1],
+        });
+      }
+      if (guitarSubOverride.gainB > 1e-4) {
+        activeStems.push({
+          gain: guitarSubOverride.gainB * INT16_TO_FLOAT,
+          left: guitarSubOverride.subB[0],
+          right: guitarSubOverride.subB[1],
+        });
+      }
+      continue;
+    }
+    if (gains[id] > 1e-4) {
+      activeStems.push({
+        gain: gains[id] * INT16_TO_FLOAT,
+        left: storedStems.stems[id][0],
+        right: storedStems.stems[id][1],
+      });
+    }
+  }
 
   const sameRate = storedStems.sampleRate === engineSampleRate;
   const rateRatio = storedStems.sampleRate / engineSampleRate;
