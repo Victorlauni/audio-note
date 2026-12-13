@@ -6,7 +6,8 @@ import {
   AnalysisRunner,
 } from './audio/analysisRunner';
 import { sanitizeEqSettings, type EqSettings } from './audio/eqPresets';
-import { mixStemsIntoBaseBuffer } from './audio/stemMixer';
+import { MidiTabCancelledError, MidiTabRunner } from './audio/midiTabRunner';
+import { mixStemsIntoBaseBuffer, stemRangeCovers } from './audio/stemMixer';
 import {
   StemsCancelledError,
   StemsRunner,
@@ -24,6 +25,7 @@ import { ChordsBeatsPanel } from './components/ChordsBeatsPanel';
 import { EqFilterPanel } from './components/EqFilterPanel';
 import { GlobalMemoPanel } from './components/GlobalMemoPanel';
 import { Header, type SaveStatus } from './components/Header';
+import { MidiTabPanel } from './components/MidiTabPanel';
 import { Modals, type ActiveModalType } from './components/Modals';
 import { ProjectsDrawer } from './components/ProjectsDrawer';
 import { StemsPanel } from './components/StemsPanel';
@@ -34,9 +36,11 @@ import {
   clearAllData,
   deleteProject,
   deleteProjectAnalysis,
+  deleteProjectMidiTab,
   deleteProjectStems,
   getProjectAnalysis,
   getProjectMedia,
+  getProjectMidiTab,
   getProjectStems,
   getTotalMediaBytes,
   getTotalStemBytes,
@@ -44,17 +48,21 @@ import {
   saveProject,
   saveProjectAnalysis,
   saveProjectMedia,
+  saveProjectMidiTab,
   saveProjectStems,
 } from './storage/db';
 import {
   clearCachedAnalysisModels,
+  clearCachedBasicPitchModel,
   clearCachedModels,
   getAllCachedModelsInfo,
   getCachedAnalysisModelsInfo,
+  getCachedBasicPitchInfo,
   getPreferredModelPrecision,
   setPreferredModelPrecision,
   type AnalysisModelKey,
   type CachedAnalysisModelInfo,
+  type CachedBasicPitchInfo,
   type CachedModelInfo,
 } from './storage/opfsModelCache';
 import {
@@ -68,6 +76,14 @@ import {
   type ChordDisplayMode,
   type StoredProjectAnalysis,
 } from './types/analysis';
+import type {
+  MidiNoteEvent,
+  MidiPitchRangePreset,
+  MidiTabProgress,
+  MidiTabScope,
+  MidiTabSource,
+  StoredProjectMidiTab,
+} from './types/midiTab';
 import {
   PROJECT_SCHEMA_VERSION,
   createDefaultEqSettings,
@@ -141,6 +157,9 @@ export default function App() {
   const engineRef = useRef<HtmlMediaAudioEngine | null>(null);
   const stemsRunnerRef = useRef<StemsRunner | null>(null);
   const analysisRunnerRef = useRef<AnalysisRunner | null>(null);
+  const midiTabRunnerRef = useRef<MidiTabRunner | null>(null);
+  const midiMediaVersionRef = useRef(0);
+  const midiJobRef = useRef<symbol | null>(null);
   const mixerThrottleRef = useRef<number | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const emptyFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -217,6 +236,20 @@ export default function App() {
   const [showBeatGrid, setShowBeatGrid] = useState(true);
   const [showChordLane, setShowChordLane] = useState(true);
 
+  const [isMidiTabOpen, setIsMidiTabOpen] = useState(false);
+  const [projectMidiTab, setProjectMidiTab] = useState<StoredProjectMidiTab | null>(null);
+  const [midiSourceChoice, setMidiSourceChoice] = useState<MidiTabSource | null>(null);
+  const midiSource = projectStems ? (midiSourceChoice ?? 'guitar') : 'full';
+  const [midiRangePreset, setMidiRangePreset] = useState<MidiPitchRangePreset>('guitar');
+  const [isMidiAudioReady, setIsMidiAudioReady] = useState(false);
+  const [midiProgress, setMidiProgress] = useState<MidiTabProgress | null>(null);
+  const [midiError, setMidiError] = useState<string | null>(null);
+  const [isMidiReconfiguring, setIsMidiReconfiguring] = useState(false);
+  const [cachedBasicPitch, setCachedBasicPitch] = useState<CachedBasicPitchInfo>({
+    cached: false,
+    bytes: 0,
+  });
+
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [modal, setModal] = useState<ActiveModalType>(null);
   const [pendingRemoveId, setPendingRemoveId] = useState<string | null>(null);
@@ -246,12 +279,14 @@ export default function App() {
 
   const refreshCachedModels = useCallback(async () => {
     try {
-      const [stemInfo, analysisInfo] = await Promise.all([
+      const [stemInfo, analysisInfo, basicPitchInfo] = await Promise.all([
         getAllCachedModelsInfo(),
         getCachedAnalysisModelsInfo(),
+        getCachedBasicPitchInfo(),
       ]);
       setCachedModels(stemInfo);
       setCachedAnalysisModels(analysisInfo);
+      setCachedBasicPitch(basicPitchInfo);
     } catch {
       // Ignore OPFS inspection errors
     }
@@ -304,6 +339,20 @@ export default function App() {
     [persistNow, scheduleAutosave],
   );
 
+  const resetMidiForMedia = useCallback(() => {
+    midiMediaVersionRef.current++;
+    midiJobRef.current = null;
+    midiTabRunnerRef.current?.cancel();
+    setIsMidiAudioReady(false);
+    setProjectMidiTab(null);
+    setMidiSourceChoice(null);
+    setMidiRangePreset('guitar');
+    setMidiProgress(null);
+    setMidiError(null);
+    setIsMidiReconfiguring(false);
+    return midiMediaVersionRef.current;
+  }, []);
+
   const loadProjectIntoEngine = useCallback(
     async (rawProj: ProjectRecord) => {
       const proj = normalizeProjectRecord(rawProj);
@@ -311,6 +360,8 @@ export default function App() {
       if (!engine) return;
 
       engine.unload();
+      const mediaVersion = resetMidiForMedia();
+      setIsDecodingWaveform(false);
       stemsRunnerRef.current?.cancel();
       analysisRunnerRef.current?.cancel();
       setStemProgress(null);
@@ -338,6 +389,7 @@ export default function App() {
       engine.setLoop(proj.loop);
 
       const blob = await getProjectMedia(proj.id);
+      if (midiMediaVersionRef.current !== mediaVersion) return;
       if (!blob) {
         setHasMediaBlob(false);
         return;
@@ -345,6 +397,7 @@ export default function App() {
 
       try {
         const info = await engine.loadBlob(blob);
+        if (midiMediaVersionRef.current !== mediaVersion) return;
         setHasMediaBlob(true);
         setStretchMode(info.stretchMode);
         const resolvedDuration = info.duration || proj.audio.duration || 0;
@@ -354,11 +407,18 @@ export default function App() {
         engine.seek(targetTime);
         setCurrentTime(targetTime);
 
-        // Restore cached AI stems and Beat/Chord analysis for this project if present
-        const [savedStems, savedAnalysis] = await Promise.all([
+        const [savedStems, savedAnalysis, savedMidiTab] = await Promise.all([
           getProjectStems(proj.id).catch(() => null),
           getProjectAnalysis(proj.id).catch(() => null),
+          getProjectMidiTab(proj.id).catch(() => null),
         ]);
+        if (midiMediaVersionRef.current !== mediaVersion) return;
+        if (savedMidiTab) {
+          setProjectMidiTab(savedMidiTab);
+          setMidiSourceChoice(savedMidiTab.source);
+          setMidiRangePreset(savedMidiTab.rangePreset);
+        }
+        setIsMidiAudioReady(Boolean(engine.getOriginalPcm()?.left.length));
         if (savedStems && activeProjectRef.current?.id === proj.id) {
           setProjectStems(savedStems);
           setAnalysisSource((prev) => (prev === 'full' ? 'harmonic' : prev));
@@ -366,6 +426,7 @@ export default function App() {
         } else if (activeProjectRef.current?.id === proj.id) {
           setAnalysisSource('full');
         }
+        if (midiMediaVersionRef.current !== mediaVersion) return;
         if (savedAnalysis && activeProjectRef.current?.id === proj.id) {
           setProjectAnalysis(savedAnalysis);
           setAnalysisMode(savedAnalysis.mode);
@@ -390,11 +451,12 @@ export default function App() {
           void saveProject(upgraded);
         }
       } catch {
+        if (midiMediaVersionRef.current !== mediaVersion) return;
         setHasMediaBlob(false);
         showToast('Saved media could not be played in this browser.');
       }
     },
-    [showToast],
+    [resetMidiForMedia, showToast],
   );
 
   // Initialize Audio Engine & hydrate most recent project from IndexedDB
@@ -441,6 +503,8 @@ export default function App() {
     stemsRunnerRef.current = stemsRunner;
     const analysisRunner = new AnalysisRunner();
     analysisRunnerRef.current = analysisRunner;
+    const midiTabRunner = new MidiTabRunner();
+    midiTabRunnerRef.current = midiTabRunner;
 
     void detectWebGpuSupport().then(setWebGpuSupport);
     void refreshCachedModels();
@@ -490,6 +554,10 @@ export default function App() {
       stemsRunnerRef.current = null;
       analysisRunner.dispose();
       analysisRunnerRef.current = null;
+      midiMediaVersionRef.current++;
+      midiJobRef.current = null;
+      midiTabRunner.dispose();
+      midiTabRunnerRef.current = null;
       engine.destroy();
       engineRef.current = null;
     };
@@ -505,6 +573,7 @@ export default function App() {
       const engine = engineRef.current;
       if (!engine) return;
 
+      const mediaVersion = resetMidiForMedia();
       setModal(null);
       setIsDrawerOpen(false);
       setSaveStatus('saving');
@@ -522,6 +591,7 @@ export default function App() {
 
         const info = await engine.loadBlob(file);
         const fingerprint = await computeFileFingerprint(file, file.name);
+        if (midiMediaVersionRef.current !== mediaVersion) return;
         const format = detectFormatBadge(file.name, file.type);
         const videoFlag = info.hasVideo || isLikelyVideoFile(file.name, file.type);
 
@@ -582,6 +652,7 @@ export default function App() {
         await deleteProjectStems(projectId).catch(() => {});
         await deleteProjectAnalysis(projectId).catch(() => {});
         await saveProject(record);
+        if (midiMediaVersionRef.current !== mediaVersion) return;
 
         const defaultMixer = createDefaultStemMixerState();
         setProjectStems(null);
@@ -602,6 +673,7 @@ export default function App() {
         setActiveProject(record);
         activeProjectRef.current = record;
         setHasMediaBlob(true);
+        setIsMidiAudioReady(Boolean(engine.getOriginalPcm()?.left.length));
         setStretchMode(info.stretchMode);
         setDuration(info.duration);
         setCurrentTime(seekTime);
@@ -615,7 +687,7 @@ export default function App() {
         if (!info.decodedPeaks) {
           setIsDecodingWaveform(true);
           const decoded = await extractWaveformPeaks(file);
-          if (decoded && activeProjectRef.current?.id === projectId) {
+          if (decoded && midiMediaVersionRef.current === mediaVersion && activeProjectRef.current?.id === projectId) {
             const enriched: ProjectRecord = {
               ...activeProjectRef.current,
               peaks: decoded.peaks,
@@ -635,13 +707,14 @@ export default function App() {
           }
         }
       } catch (err) {
+        if (midiMediaVersionRef.current !== mediaVersion) return;
         setSaveStatus('error');
         showToast(err instanceof Error ? err.message : 'Failed to load media file.');
       } finally {
-        setIsDecodingWaveform(false);
+        if (midiMediaVersionRef.current === mediaVersion) setIsDecodingWaveform(false);
       }
     },
-    [refreshStorageStats, showToast],
+    [refreshStorageStats, resetMidiForMedia, showToast],
   );
 
   // Playback, Loop, Speed, Pitch, EQ & Label Handlers
@@ -1108,6 +1181,113 @@ export default function App() {
     showToast('Cleared cached Beat This! & BTC models from OPFS');
   }, [refreshCachedModels, showToast]);
 
+  const handleTranscribeMidi = useCallback(
+    async (scope: MidiTabScope) => {
+      const project = activeProjectRef.current;
+      const runner = midiTabRunnerRef.current;
+      const pcm = engineRef.current?.getOriginalPcm();
+      if (!project || !runner || !isMidiAudioReady || !pcm || midiJobRef.current) return;
+
+      const songDuration = pcm.left.length / pcm.sampleRate;
+      const { a, b } = project.loop;
+      const rangeStart = scope === 'loop' && a !== null ? clamp(a, 0, songDuration) : 0;
+      const rangeEnd = scope === 'loop' && b !== null ? clamp(b, 0, songDuration) : songDuration;
+      const startSample = Math.floor(rangeStart * pcm.sampleRate);
+      const endSample = Math.min(pcm.left.length, Math.ceil(rangeEnd * pcm.sampleRate));
+      if (scope === 'loop' && (a === null || b === null || rangeEnd - rangeStart < 0.25)) {
+        setMidiError('Set an A–B loop of at least 0.25 seconds.');
+        return;
+      }
+      if (endSample <= startSample) return;
+
+      const stems = midiSource === 'full' ? null : projectStems;
+      if (stems && !stemRangeCovers(stems, rangeStart, rangeEnd)) {
+        setMidiError('Use Full Mix or separate stems for the entire transcription range.');
+        return;
+      }
+
+      const job = Symbol();
+      midiJobRef.current = job;
+      setMidiError(null);
+      setMidiProgress({ phase: 'transcribing', message: 'Preparing audio…', progress: 0 });
+
+      try {
+        const [left, right] = stems
+          ? mixStemsIntoBaseBuffer(
+              [pcm.left, pcm.right],
+              stems,
+              { guitar: 0, bass: 0, drums: 0, vocals: 0, piano: 0, other: 0, [midiSource]: 1 },
+              pcm.sampleRate,
+            )
+          : [pcm.left, pcm.right];
+        const result = await runner.transcribeAudio({
+          projectId: project.id,
+          scope,
+          source: midiSource,
+          rangePreset: midiRangePreset,
+          rangeStart,
+          rangeEnd,
+          sampleRate: pcm.sampleRate,
+          left: left.subarray(startSample, endSample),
+          right: right.subarray(startSample, endSample),
+          onProgress: (progress) => {
+            if (midiJobRef.current === job) setMidiProgress(progress);
+          },
+        });
+        if (midiJobRef.current !== job) return;
+        await saveProjectMidiTab(result);
+        if (midiJobRef.current !== job) return;
+        setProjectMidiTab(result);
+        setIsMidiReconfiguring(false);
+      } catch (error) {
+        if (midiJobRef.current !== job) return;
+        if (error instanceof MidiTabCancelledError) {
+          showToast('MIDI transcription cancelled');
+        } else {
+          setMidiError(error instanceof Error ? error.message : 'MIDI transcription failed.');
+        }
+      } finally {
+        if (midiJobRef.current === job) {
+          midiJobRef.current = null;
+          setMidiProgress(null);
+        }
+        void refreshCachedModels();
+      }
+    },
+    [isMidiAudioReady, midiRangePreset, midiSource, projectStems, refreshCachedModels, showToast],
+  );
+
+  const handleUpdateMidiNotes = useCallback((notes: MidiNoteEvent[]) => {
+    if (!projectMidiTab || projectMidiTab.projectId !== activeProjectRef.current?.id) return;
+    const updated = { ...projectMidiTab, notes };
+    const mediaVersion = midiMediaVersionRef.current;
+    setProjectMidiTab(updated);
+    void saveProjectMidiTab(updated).catch(() => {
+      if (midiMediaVersionRef.current === mediaVersion) showToast('MIDI note edits could not be saved.');
+    });
+  }, [projectMidiTab, showToast]);
+
+  const handleClearMidiTab = useCallback(async () => {
+    const projectId = activeProjectRef.current?.id;
+    if (!projectId) return;
+    const mediaVersion = midiMediaVersionRef.current;
+    try {
+      await deleteProjectMidiTab(projectId);
+      if (midiMediaVersionRef.current !== mediaVersion) return;
+      setProjectMidiTab(null);
+      setIsMidiReconfiguring(false);
+      setMidiError(null);
+    } catch {
+      if (midiMediaVersionRef.current === mediaVersion) showToast('Could not remove saved MIDI and tab.');
+    }
+  }, [showToast]);
+
+  const handleClearBasicPitchModel = useCallback(async () => {
+    midiTabRunnerRef.current?.dispose();
+    await clearCachedBasicPitchModel();
+    await refreshCachedModels();
+  }, [refreshCachedModels]);
+
   const displayedPeaks = useMemo(() => {
     if (!activeProject) return [];
     if (!projectStems || waveformSource === 'full') {
@@ -1233,6 +1413,8 @@ export default function App() {
     async (targetId: string) => {
       const wasActive = activeProjectRef.current?.id === targetId;
       if (wasActive) {
+        resetMidiForMedia();
+        setIsMidiTabOpen(false);
         engineRef.current?.unload();
         setIsPlaying(false);
         setShowVideo(false);
@@ -1267,7 +1449,7 @@ export default function App() {
       }
       showToast('Removed project and cached media');
     },
-    [loadProjectIntoEngine, showToast],
+    [loadProjectIntoEngine, resetMidiForMedia, showToast],
   );
 
   const handleConfirmRemove = useCallback(async () => {
@@ -1282,6 +1464,7 @@ export default function App() {
     engineRef.current?.unload();
     stemsRunnerRef.current?.cancel();
     analysisRunnerRef.current?.cancel();
+    resetMidiForMedia();
     await clearAllData();
     setProjects([]);
     setTotalStorageBytes(0);
@@ -1294,6 +1477,7 @@ export default function App() {
     setAnalysisError(null);
     setIsStemsOpen(false);
     setIsAnalysisOpen(false);
+    setIsMidiTabOpen(false);
     setActiveProject(null);
     activeProjectRef.current = null;
     setHasMediaBlob(false);
@@ -1305,7 +1489,7 @@ export default function App() {
     setModal(null);
     setIsDrawerOpen(false);
     showToast('Cleared all local IndexedDB projects');
-  }, [showToast]);
+  }, [resetMidiForMedia, showToast]);
 
   // JSON Export & Import
   const handleExportJson = useCallback(() => {
@@ -1438,6 +1622,25 @@ export default function App() {
   const handleToggleEq = useCallback(() => setIsEqOpen((v) => !v), []);
   const handleToggleStems = useCallback(() => setIsStemsOpen((v) => !v), []);
   const handleToggleAnalysis = useCallback(() => setIsAnalysisOpen((v) => !v), []);
+  const handleToggleMidiTab = useCallback(() => setIsMidiTabOpen((v) => !v), []);
+  const handleStartMidiReconfigure = useCallback(() => {
+    setMidiError(null);
+    setIsMidiReconfiguring(true);
+  }, []);
+  const handleCancelMidiReconfigure = useCallback(() => {
+    setMidiError(null);
+    setIsMidiReconfiguring(false);
+  }, []);
+  const handleTranscribeMidiClick = useCallback(
+    (scope: MidiTabScope) => void handleTranscribeMidi(scope),
+    [handleTranscribeMidi],
+  );
+  const handleClearMidiTabClick = useCallback(() => void handleClearMidiTab(), [handleClearMidiTab]);
+  const handleClearBasicPitchClick = useCallback(
+    () => void handleClearBasicPitchModel(),
+    [handleClearBasicPitchModel],
+  );
+  const handleCancelMidi = useCallback(() => midiTabRunnerRef.current?.cancel(), []);
   const handleToggleBeatGrid = useCallback(() => setShowBeatGrid((v) => !v), []);
   const handleToggleChordLane = useCallback(() => setShowChordLane((v) => !v), []);
   const handleStartReanalyze = useCallback(() => setIsReanalyzing(true), []);
@@ -1718,6 +1921,8 @@ export default function App() {
                 stemRangeEnd={projectStems?.rangeEnd}
                 analysis={projectAnalysis}
                 isAnalysisOpen={isAnalysisOpen}
+                midiTabAvailable={Boolean(projectMidiTab)}
+                isMidiTabOpen={isMidiTabOpen}
                 chordDisplay={chordDisplay}
                 showBeatGrid={showBeatGrid}
                 showChordLane={showChordLane}
@@ -1725,6 +1930,7 @@ export default function App() {
                 onToggleEq={handleToggleEq}
                 onToggleStems={handleToggleStems}
                 onToggleAnalysis={handleToggleAnalysis}
+                onToggleMidiTab={handleToggleMidiTab}
                 onChangeWaveformSource={setWaveformSource}
                 onChangeChordDisplay={setChordDisplay}
                 onToggleBeatGrid={handleToggleBeatGrid}
@@ -1779,6 +1985,38 @@ export default function App() {
                   onCancelReanalyze={handleCancelReanalyze}
                   onClearAnalysis={handleClearAnalysisClick}
                   onClearAnalysisModels={handleClearAnalysisModelsClick}
+                />
+              )}
+
+              {isMidiTabOpen && (
+                <MidiTabPanel
+                  key={activeProject.id}
+                  midiTab={projectMidiTab}
+                  source={midiSource}
+                  rangePreset={midiRangePreset}
+                  stems={projectStems}
+                  isAudioReady={isMidiAudioReady}
+                  cachedModel={cachedBasicPitch}
+                  webGpuSupport={webGpuSupport}
+                  progress={midiProgress}
+                  errorMessage={midiError}
+                  isReconfiguring={isMidiReconfiguring}
+                  duration={duration || activeProject.audio.duration}
+                  currentTime={currentTime}
+                  loop={activeProject.loop}
+                  beats={projectAnalysis?.beats}
+                  bpm={projectAnalysis?.bpm ?? (Number(activeProject.memo.bpm) || 120)}
+                  trackTitle={activeProject.title}
+                  onChangeSource={setMidiSourceChoice}
+                  onChangeRangePreset={setMidiRangePreset}
+                  onTranscribe={handleTranscribeMidiClick}
+                  onCancel={handleCancelMidi}
+                  onStartReconfigure={handleStartMidiReconfigure}
+                  onCancelReconfigure={handleCancelMidiReconfigure}
+                  onUpdateNotes={handleUpdateMidiNotes}
+                  onSeek={handleSeek}
+                  onClearMidiTab={handleClearMidiTabClick}
+                  onClearModel={handleClearBasicPitchClick}
                 />
               )}
 

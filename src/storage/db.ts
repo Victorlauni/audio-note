@@ -1,13 +1,15 @@
 import type { StoredProjectAnalysis } from '../types/analysis';
+import type { StoredProjectMidiTab } from '../types/midiTab';
 import type { ProjectRecord } from '../types/project';
 import { STEM_DISPLAY_ORDER, type StoredProjectStems } from '../types/stems';
 
 const DB_NAME = 'earlab-db';
-const DB_VERSION = 4;
+const DB_VERSION = 5;
 const PROJECTS_STORE = 'projects';
 const MEDIA_STORE = 'media';
 const STEMS_STORE = 'stems';
 const ANALYSIS_STORE = 'analysis';
+const MIDITAB_STORE = 'miditab';
 const MEDIA_SIZE_INDEX = 'size';
 const STEMS_BYTES_INDEX = 'byteSize';
 
@@ -50,6 +52,9 @@ function openDatabase(): Promise<IDBDatabase> {
 
       if (!db.objectStoreNames.contains(ANALYSIS_STORE)) {
         db.createObjectStore(ANALYSIS_STORE, { keyPath: 'projectId' });
+      }
+      if (!db.objectStoreNames.contains(MIDITAB_STORE)) {
+        db.createObjectStore(MIDITAB_STORE, { keyPath: 'projectId' });
       }
     };
     req.onsuccess = () => {
@@ -123,9 +128,10 @@ export async function saveProject(project: ProjectRecord): Promise<void> {
 
 export async function saveProjectMedia(id: string, blob: Blob): Promise<void> {
   const record: StoredMediaRecord = { id, blob, size: blob.size };
-  await runTx<IDBValidKey>(MEDIA_STORE, 'readwrite', (tx) =>
-    tx.objectStore(MEDIA_STORE).put(record),
-  );
+  await runTx<void>([MEDIA_STORE, MIDITAB_STORE], 'readwrite', (tx) => {
+    tx.objectStore(MEDIA_STORE).put(record);
+    tx.objectStore(MIDITAB_STORE).delete(id);
+  });
 }
 
 export async function getProjectMedia(id: string): Promise<Blob | null> {
@@ -196,28 +202,55 @@ export async function deleteProjectAnalysis(projectId: string): Promise<void> {
   });
 }
 
+export async function saveProjectMidiTab(
+  midiTab: StoredProjectMidiTab,
+): Promise<void> {
+  await runTx<IDBValidKey>(MIDITAB_STORE, 'readwrite', (tx) =>
+    tx.objectStore(MIDITAB_STORE).put(midiTab),
+  );
+}
+
+export async function getProjectMidiTab(
+  projectId: string,
+): Promise<StoredProjectMidiTab | null> {
+  const row = await runTx<StoredProjectMidiTab | undefined>(
+    MIDITAB_STORE,
+    'readonly',
+    (tx) => tx.objectStore(MIDITAB_STORE).get(projectId),
+  );
+  return row ?? null;
+}
+
+export async function deleteProjectMidiTab(projectId: string): Promise<void> {
+  await runTx<void>(MIDITAB_STORE, 'readwrite', (tx) => {
+    tx.objectStore(MIDITAB_STORE).delete(projectId);
+  });
+}
+
 export async function deleteProject(id: string): Promise<void> {
   await runTx<void>(
-    [PROJECTS_STORE, MEDIA_STORE, STEMS_STORE, ANALYSIS_STORE],
+    [PROJECTS_STORE, MEDIA_STORE, STEMS_STORE, ANALYSIS_STORE, MIDITAB_STORE],
     'readwrite',
     (tx) => {
       tx.objectStore(PROJECTS_STORE).delete(id);
       tx.objectStore(MEDIA_STORE).delete(id);
       tx.objectStore(STEMS_STORE).delete(id);
       tx.objectStore(ANALYSIS_STORE).delete(id);
+      tx.objectStore(MIDITAB_STORE).delete(id);
     },
   );
 }
 
 export async function clearAllData(): Promise<void> {
   await runTx<void>(
-    [PROJECTS_STORE, MEDIA_STORE, STEMS_STORE, ANALYSIS_STORE],
+    [PROJECTS_STORE, MEDIA_STORE, STEMS_STORE, ANALYSIS_STORE, MIDITAB_STORE],
     'readwrite',
     (tx) => {
       tx.objectStore(PROJECTS_STORE).clear();
       tx.objectStore(MEDIA_STORE).clear();
       tx.objectStore(STEMS_STORE).clear();
       tx.objectStore(ANALYSIS_STORE).clear();
+      tx.objectStore(MIDITAB_STORE).clear();
     },
   );
 }

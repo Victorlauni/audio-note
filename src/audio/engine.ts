@@ -340,6 +340,7 @@ export class HtmlMediaAudioEngine implements AudioEngineInterface {
     this.pause();
     this.stopMonitor();
     this.teardownStretchNode();
+    this.originalChannels = null;
     this.revokeObjectUrl();
 
     const url = URL.createObjectURL(blob);

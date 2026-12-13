@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Crosshair,
   Minus,
+  Music,
   Music2,
   Plus,
   SlidersHorizontal,
@@ -40,6 +41,8 @@ interface WaveformCanvasProps {
   stemRangeEnd?: number;
   analysis?: StoredProjectAnalysis | null;
   isAnalysisOpen?: boolean;
+  midiTabAvailable?: boolean;
+  isMidiTabOpen?: boolean;
   chordDisplay?: ChordDisplayMode;
   showBeatGrid?: boolean;
   showChordLane?: boolean;
@@ -47,6 +50,7 @@ interface WaveformCanvasProps {
   onToggleEq: () => void;
   onToggleStems?: () => void;
   onToggleAnalysis?: () => void;
+  onToggleMidiTab?: () => void;
   onChangeWaveformSource?: (source: WaveformSource) => void;
   onChangeChordDisplay?: (mode: ChordDisplayMode) => void;
   onToggleBeatGrid?: () => void;
@@ -192,6 +196,8 @@ export const WaveformCanvas = memo(function WaveformCanvas({
   stemRangeEnd,
   analysis = null,
   isAnalysisOpen = false,
+  midiTabAvailable = false,
+  isMidiTabOpen = false,
   chordDisplay = 'extended',
   showBeatGrid = true,
   showChordLane = true,
@@ -199,6 +205,7 @@ export const WaveformCanvas = memo(function WaveformCanvas({
   onToggleEq,
   onToggleStems,
   onToggleAnalysis,
+  onToggleMidiTab,
   onChangeWaveformSource,
   onChangeChordDisplay,
   onToggleBeatGrid,
@@ -808,6 +815,29 @@ export const WaveformCanvas = memo(function WaveformCanvas({
                   className={`w-2 h-2 rounded-full ${
                     isAnalysisOpen ? 'bg-slate-950' : 'bg-[var(--accent-pin)]'
                   }`}
+                />
+              )}
+            </button>
+          )}
+
+          {onToggleMidiTab && (
+            <button
+              type="button"
+              onClick={onToggleMidiTab}
+              aria-expanded={isMidiTabOpen}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border transition cursor-pointer ${
+                isMidiTabOpen
+                  ? 'bg-emerald-400 text-slate-950 border-transparent font-semibold'
+                  : 'bg-[var(--bg-app)] text-[var(--text-primary)] border-[var(--border-subtle)] hover:border-emerald-500'
+              }`}
+            >
+              <Music className="w-3.5 h-3.5" />
+              <span>MIDI &amp; Tab</span>
+              {midiTabAvailable && (
+                <span
+                  role="img"
+                  aria-label="Saved transcription"
+                  className={`w-2 h-2 rounded-full ${isMidiTabOpen ? 'bg-emerald-900' : 'bg-emerald-400'}`}
                 />
               )}
             </button>

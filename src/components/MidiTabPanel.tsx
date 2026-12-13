@@ -1,0 +1,997 @@
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Copy,
+  Cpu,
+  Download,
+  FileCode2,
+  HardDrive,
+  Loader2,
+  Music,
+  RefreshCw,
+  Scissors,
+  Trash2,
+  Volume2,
+  Waves,
+  X,
+} from 'lucide-react';
+import {
+  downloadMidiFile,
+  generateAsciiTab,
+  quantizeNoteStart,
+  solveGuitarFretboard,
+} from '../audio/midiTabTools';
+import { stemRangeCovers } from '../audio/stemMixer';
+import type { WebGpuSupportInfo } from '../audio/stemsRunner';
+import {
+  BASIC_PITCH_MODEL_SPEC,
+  type CachedBasicPitchInfo,
+} from '../storage/opfsModelCache';
+import type { BeatEvent } from '../types/analysis';
+import {
+  GUITAR_TUNINGS,
+  MIDI_PITCH_RANGES,
+  midiToNoteName,
+  type GuitarTuningId,
+  type MidiNoteEvent,
+  type MidiPitchRangePreset,
+  type MidiQuantizeMode,
+  type MidiTabProgress,
+  type MidiTabScope,
+  type MidiTabSource,
+  type StoredProjectMidiTab,
+} from '../types/midiTab';
+import type { LoopRegion } from '../types/project';
+import type { StoredProjectStems } from '../types/stems';
+import { clamp, formatBytes, formatTime } from '../utils/time';
+
+interface MidiTabPanelProps {
+  midiTab: StoredProjectMidiTab | null;
+  source: MidiTabSource;
+  rangePreset: MidiPitchRangePreset;
+  stems: Pick<StoredProjectStems, 'scope' | 'rangeStart' | 'rangeEnd'> | null;
+  isAudioReady: boolean;
+  cachedModel: CachedBasicPitchInfo;
+  webGpuSupport: WebGpuSupportInfo;
+  progress: MidiTabProgress | null;
+  errorMessage: string | null;
+  isReconfiguring: boolean;
+  duration: number;
+  currentTime: number;
+  loop: LoopRegion;
+  beats?: BeatEvent[];
+  bpm: number;
+  trackTitle: string;
+  onChangeSource: (src: MidiTabSource) => void;
+  onChangeRangePreset: (preset: MidiPitchRangePreset) => void;
+  onTranscribe: (scope: MidiTabScope) => void;
+  onCancel: () => void;
+  onStartReconfigure: () => void;
+  onCancelReconfigure: () => void;
+  onUpdateNotes: (nextNotes: MidiNoteEvent[]) => void;
+  onSeek: (timeSec: number) => void;
+  onClearMidiTab: () => void;
+  onClearModel: () => void;
+}
+
+type StudioViewMode = 'both' | 'tab' | 'roll';
+
+function playAuditionTone(midi: number): void {
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.value = 440 * Math.pow(2, (midi - 69) / 12);
+    gain.gain.setValueAtTime(0.16, ctx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.32);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start();
+    osc.stop(ctx.currentTime + 0.34);
+    window.setTimeout(() => void ctx.close().catch(() => {}), 400);
+  } catch {
+    // Ignore audio context errors in restricted contexts
+  }
+}
+
+export const MidiTabPanel = memo(function MidiTabPanel({
+  midiTab,
+  source,
+  rangePreset,
+  stems,
+  isAudioReady,
+  cachedModel,
+  webGpuSupport,
+  progress,
+  errorMessage,
+  isReconfiguring,
+  duration,
+  currentTime,
+  loop,
+  beats,
+  bpm,
+  trackTitle,
+  onChangeSource,
+  onChangeRangePreset,
+  onTranscribe,
+  onCancel,
+  onStartReconfigure,
+  onCancelReconfigure,
+  onUpdateNotes,
+  onSeek,
+  onClearMidiTab,
+  onClearModel,
+}: MidiTabPanelProps) {
+  const [viewMode, setViewMode] = useState<StudioViewMode>('both');
+  const [confThreshold, setConfThreshold] = useState<number>(0.42);
+  const [minDurationMs, setMinDurationMs] = useState<number>(70);
+  const [quantizeMode, setQuantizeMode] = useState<MidiQuantizeMode>('1/16');
+  const [tuningId, setTuningId] = useState<GuitarTuningId>('standard');
+  const [selectedNoteId, setSelectedNoteId] = useState<string | null>(null);
+  const [showAscii, setShowAscii] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [viewport, setViewport] = useState({ left: 0, width: 1200 });
+
+  const hasValidLoop = loop.a !== null && loop.b !== null && loop.b - loop.a >= 0.25;
+  const loopDur = hasValidLoop && loop.a !== null && loop.b !== null ? loop.b - loop.a : 0;
+  const needsFullMixForLoop = source !== 'full' && stems && loop.a !== null && loop.b !== null &&
+    !stemRangeCovers(stems, loop.a, loop.b);
+  const needsFullMixForSong = source !== 'full' && stems?.scope === 'loop';
+
+  const visibleNotes = useMemo(() => {
+    if (!midiTab) return [];
+    const safeBpm = bpm || 120;
+    return midiTab.notes
+      .filter(
+        (n) =>
+          n.confidence >= confThreshold &&
+          n.duration * 1000 >= minDurationMs,
+      )
+      .map((n) => ({
+        ...n,
+        start: clamp(
+          quantizeNoteStart(n.start, beats, safeBpm, quantizeMode),
+          midiTab.rangeStart,
+          Math.max(n.start, midiTab.rangeEnd - n.duration),
+        ),
+      }))
+      .sort((a, b) => a.start - b.start || a.midi - b.midi);
+  }, [beats, bpm, confThreshold, midiTab, minDurationMs, quantizeMode]);
+
+  const fretMap = useMemo(
+    () => solveGuitarFretboard(visibleNotes, tuningId),
+    [tuningId, visibleNotes],
+  );
+
+  const asciiPreview = useMemo(() => {
+    if (!showAscii || !midiTab || !fretMap.size) return null;
+    return generateAsciiTab(visibleNotes, fretMap, tuningId, midiTab.rangeStart, midiTab.rangeEnd, bpm);
+  }, [showAscii, midiTab, visibleNotes, fretMap, tuningId, bpm]);
+
+  useEffect(() => setCopyStatus('idle'), [asciiPreview]);
+  useEffect(() => {
+    if (copyStatus !== 'copied') return;
+    const timer = window.setTimeout(() => setCopyStatus('idle'), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copyStatus]);
+
+  const rangeStart = midiTab?.rangeStart ?? 0;
+  const rangeEnd = midiTab?.rangeEnd ?? 0;
+  const spanDuration = Math.max(0.001, rangeEnd - rangeStart);
+  const trackWidthPx = useMemo(() => {
+    const lastTime = Array<number>(6).fill(-Infinity);
+    let scale = 180;
+    for (const note of visibleNotes) {
+      const position = fretMap.get(note.id);
+      if (!position) continue;
+      const gap = note.start - lastTime[position.stringIdx];
+      if (gap > 0) scale = Math.max(scale, 48 / gap);
+      lastTime[position.stringIdx] = note.start;
+    }
+    return Math.max(760, Math.ceil(spanDuration * scale));
+  }, [visibleNotes, fretMap, spanDuration]);
+  const playheadInRange = currentTime >= rangeStart && currentTime <= rangeEnd;
+  const playheadPx = playheadInRange
+    ? ((currentTime - rangeStart) / spanDuration) * trackWidthPx
+    : -1;
+  const studioOpen = Boolean(midiTab && !progress && !isReconfiguring);
+  const readViewport = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (el) setViewport({ left: el.scrollLeft, width: el.clientWidth });
+  }, []);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!studioOpen || !el) return;
+    const observer = new ResizeObserver(readViewport);
+    observer.observe(el);
+    readViewport();
+    return () => observer.disconnect();
+  }, [studioOpen, readViewport, trackWidthPx]);
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el || playheadPx < 0) return;
+    if (playheadPx < el.scrollLeft || playheadPx > el.scrollLeft + el.clientWidth - 16) {
+      el.scrollLeft = Math.max(0, playheadPx - el.clientWidth * 0.2);
+    }
+  }, [playheadPx, studioOpen]);
+
+  // Keep a margin for partially visible labels and long notes crossing the left edge.
+  const { trackNotes, visibleBeats } = useMemo(() => {
+    const secondsPerPixel = spanDuration / trackWidthPx;
+    const from = rangeStart + Math.max(0, viewport.left - 100) * secondsPerPixel;
+    const to = Math.min(rangeEnd, rangeStart + (viewport.left + viewport.width + 100) * secondsPerPixel);
+    return {
+      trackNotes: visibleNotes.filter(n => n.start <= to && n.start + n.duration >= from),
+      visibleBeats: (beats ?? []).filter(b => b.isDownbeat && b.time >= from && b.time <= to),
+    };
+  }, [visibleNotes, beats, viewport, trackWidthPx, spanDuration, rangeStart, rangeEnd]);
+
+  const selectedNote = useMemo(
+    () =>
+      visibleNotes.find((n) => n.id === selectedNoteId) ?? visibleNotes[0] ?? null,
+    [selectedNoteId, visibleNotes],
+  );
+
+  const handleSelectNote = useCallback(
+    (note: MidiNoteEvent) => {
+      setSelectedNoteId(note.id);
+      onSeek(note.start);
+      playAuditionTone(note.midi + (note.bendSemitones > 0 ? note.bendSemitones : 0));
+    },
+    [onSeek],
+  );
+
+  const handleShiftString = useCallback(
+    (dir: -1 | 1) => {
+      if (!midiTab || !selectedNote) return;
+      const pos = fretMap.get(selectedNote.id);
+      if (!pos) return;
+      const open = GUITAR_TUNINGS[tuningId].openMidi;
+      let target = pos.stringIdx + dir;
+      while (target >= 0 && target < 6) {
+        const f = selectedNote.midi - open[target];
+        if (f >= 0 && f <= 24) {
+          const nextNotes = midiTab.notes.map((n) =>
+            n.id === selectedNote.id ? { ...n, preferredString: target } : n,
+          );
+          onUpdateNotes(nextNotes);
+          return;
+        }
+        target += dir;
+      }
+    },
+    [fretMap, midiTab, onUpdateNotes, selectedNote, tuningId],
+  );
+
+  const handleNudgeMidi = useCallback(
+    (delta: -1 | 1) => {
+      if (!midiTab || !selectedNote) return;
+      const nextMidi = clamp(selectedNote.midi + delta, 21, 108);
+      const nextNotes = midiTab.notes.map((n) =>
+        n.id === selectedNote.id ? { ...n, midi: nextMidi } : n,
+      );
+      onUpdateNotes(nextNotes);
+      playAuditionTone(nextMidi);
+    },
+    [midiTab, onUpdateNotes, selectedNote],
+  );
+
+  const handleDeleteSelected = useCallback(() => {
+    if (!midiTab || !selectedNote) return;
+    const nextNotes = midiTab.notes.filter((n) => n.id !== selectedNote.id);
+    setSelectedNoteId(null);
+    onUpdateNotes(nextNotes);
+  }, [midiTab, onUpdateNotes, selectedNote]);
+
+  // --- STATE 2: TRANSCRIBING PROGRESS ---
+  if (progress) {
+    const pct = Math.round(clamp(progress.progress, 0, 1) * 100);
+    return (
+      <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Loader2 className="w-4 h-4 text-emerald-400 animate-spin" />
+            <span className="text-sm font-semibold text-[var(--text-primary)]">
+              Transcribing Audio to MIDI &amp; Guitar Tab
+            </span>
+            <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-[var(--bg-card)] border border-[var(--border-subtle)] text-emerald-300">
+              Basic Pitch · {source.toUpperCase()}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onCancel}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-medium bg-[var(--bg-card)] border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 transition cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+            <span>Cancel</span>
+          </button>
+        </div>
+
+        <div className="w-full h-2.5 rounded-full bg-[var(--bg-card)] border border-[var(--border-subtle)] overflow-hidden">
+          <div
+            className="h-full bg-gradient-to-r from-[var(--accent-primary)] to-emerald-400 transition-[width] duration-150"
+            style={{ width: `${Math.max(4, pct)}%` }}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)] font-mono">
+          <span>{progress.message}</span>
+          <span>
+            {progress.phase === 'downloading' &&
+            progress.downloadedBytes !== undefined &&
+            progress.totalBytes
+              ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)} (${pct}%)`
+              : `${pct}%`}
+          </span>
+        </div>
+      </div>
+    );
+  }
+
+  // --- STATE 1: SETUP ---
+  if (!midiTab || isReconfiguring) {
+    return (
+      <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Music className="w-4 h-4 text-emerald-400" />
+            <span className="text-sm font-semibold text-[var(--text-primary)]">
+              Audio → MIDI &amp; Guitar Tab · {BASIC_PITCH_MODEL_SPEC.label}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
+                webGpuSupport.supported
+                  ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-300'
+                  : 'bg-amber-500/10 border-amber-500/35 text-amber-300'
+              }`}
+            >
+              <Cpu className="w-3 h-3" />
+              <span>{webGpuSupport.supported ? 'WebGPU Ready' : 'CPU WASM'}</span>
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
+                cachedModel.cached
+                  ? 'bg-sky-500/10 border-sky-500/35 text-sky-300'
+                  : 'bg-[var(--bg-card)] border-[var(--border-subtle)] text-[var(--text-muted)]'
+              }`}
+            >
+              <HardDrive className="w-3 h-3" />
+              <span>
+                {cachedModel.cached
+                  ? `Cached (${formatBytes(cachedModel.bytes)})`
+                  : `Downloads ${BASIC_PITCH_MODEL_SPEC.approxLabel} · Apache-2.0`}
+              </span>
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {cachedModel.cached && (
+              <button
+                type="button"
+                onClick={onClearModel}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs text-[var(--text-muted)] hover:text-rose-300 bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-rose-500/40 transition cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Clear Model</span>
+              </button>
+            )}
+            {isReconfiguring && midiTab && (
+              <button
+                type="button"
+                onClick={onCancelReconfigure}
+                className="px-2.5 py-1 rounded-lg text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] bg-[var(--bg-card)] border border-[var(--border-subtle)] cursor-pointer"
+              >
+                Back
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Source & Pitch Range Selectors */}
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg px-3 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-[var(--text-muted)]">Source:</span>
+            <div className="inline-flex flex-wrap rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)] p-0.5 gap-0.5">
+              {(
+                [
+                  ['guitar', 'Guitar Stem ★', true],
+                  ['bass', 'Bass Stem', true],
+                  ['piano', 'Piano Stem', true],
+                  ['full', 'Full Mix', false],
+                ] as const
+              ).map(([srcKey, label, needsStems]) => {
+                const disabled = needsStems && !stems;
+                const selected = source === srcKey;
+                return (
+                  <button
+                    key={srcKey}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => onChangeSource(srcKey)}
+                    title={
+                      disabled
+                        ? 'Separate AI Stems first for isolated guitar/bass/piano transcription'
+                        : `Transcribe using ${label}`
+                    }
+                    className={`px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                      selected
+                        ? 'bg-emerald-400 text-slate-950 font-semibold'
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-[var(--text-muted)]">Range:</span>
+            <div className="inline-flex rounded-lg bg-[var(--bg-app)] border border-[var(--border-subtle)] p-0.5 gap-0.5">
+              {(['guitar', 'bass', 'full'] as const).map((presetKey) => (
+                <button
+                  key={presetKey}
+                  type="button"
+                  onClick={() => onChangeRangePreset(presetKey)}
+                  className={`px-2 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
+                    rangePreset === presetKey
+                      ? 'bg-[var(--accent-primary)] text-slate-950 font-semibold'
+                      : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {MIDI_PITCH_RANGES[presetKey].label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {errorMessage && (
+          <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-xs text-rose-300">
+            {errorMessage}
+          </div>
+        )}
+
+        {!isAudioReady && (
+          <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200">
+            Decoded PCM audio is required to transcribe MIDI &amp; Guitar Tab. Load an MP3, WAV, FLAC, M4A, or MP4/AAC track.
+          </div>
+        )}
+
+        {/* Scope Cards: A-B Loop vs Full Song */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <button
+            type="button"
+            disabled={!isAudioReady || !hasValidLoop || Boolean(needsFullMixForLoop)}
+            onClick={() => onTranscribe('loop')}
+            className="text-left p-3.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-[var(--accent-loop)]/70 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+                <Scissors className="w-4 h-4 text-[var(--accent-loop)]" />
+                <span>Transcribe A–B Loop</span>
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                Fast
+              </span>
+            </div>
+            <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+              {hasValidLoop && needsFullMixForLoop
+                ? 'Use Full Mix or separate stems for this A–B loop.'
+                : hasValidLoop && loop.a !== null && loop.b !== null
+                ? `Transcribes ${formatTime(loop.a)} → ${formatTime(loop.b)} (${loopDur.toFixed(1)}s) to MIDI + 6-string tab with pitch bends.`
+                : 'Set an A–B loop on the waveform to transcribe just the solo or riff you are practicing.'}
+            </p>
+          </button>
+
+          <button
+            type="button"
+            disabled={!isAudioReady || duration <= 0 || needsFullMixForSong}
+            onClick={() => onTranscribe('full')}
+            className="text-left p-3.5 rounded-xl bg-[var(--bg-card)] border border-[var(--border-subtle)] hover:border-emerald-400/70 disabled:opacity-50 disabled:cursor-not-allowed transition cursor-pointer space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--text-primary)]">
+                <Waves className="w-4 h-4 text-emerald-400" />
+                <span>Transcribe Full Song</span>
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-[var(--bg-app)] text-[var(--text-muted)] border border-[var(--border-subtle)]">
+                {duration > 0 ? formatTime(duration) : 'Full track'}
+              </span>
+            </div>
+            <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+              {needsFullMixForSong
+                ? 'Use Full Mix or separate full-song stems.'
+                : 'Converts the full track into an editable note roll and guitar tab saved on this device.'}
+            </p>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // --- STATE 3: INTERACTIVE TAB + NOTE ROLL STUDIO ---
+  const tuning = GUITAR_TUNINGS[tuningId];
+  const minRollMidi = MIDI_PITCH_RANGES[midiTab.rangePreset].minMidi;
+  const maxRollMidi = MIDI_PITCH_RANGES[midiTab.rangePreset].maxMidi;
+  const rollSpan = Math.max(12, maxRollMidi - minRollMidi);
+
+  return (
+    <div className="bg-[var(--bg-app)] border border-[var(--border-subtle)] rounded-xl p-3.5 space-y-3">
+      {/* Studio Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] p-0.5">
+            {(
+              [
+                ['both', 'Tab + Roll'],
+                ['tab', 'Guitar Tab'],
+                ['roll', 'Note Roll'],
+              ] as const
+            ).map(([vm, label]) => (
+              <button
+                key={vm}
+                type="button"
+                onClick={() => setViewMode(vm)}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer ${
+                  viewMode === vm
+                    ? 'bg-emerald-400 text-slate-950 font-semibold'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div
+            className="inline-flex items-center gap-1.5 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg px-2 py-1 text-[11px] text-[var(--text-muted)]"
+            title="Filter out low-confidence overtone ghost notes live without re-running AI"
+          >
+            <span>Conf ≥</span>
+            <input
+              type="range"
+              min={0.22}
+              max={0.85}
+              step={0.03}
+              value={confThreshold}
+              onChange={(e) => setConfThreshold(Number(e.target.value))}
+              className="w-16 accent-emerald-400 cursor-pointer"
+              aria-label="MIDI confidence threshold"
+            />
+            <span className="font-mono text-[var(--text-primary)] w-8">
+              {confThreshold.toFixed(2)}
+            </span>
+          </div>
+
+          <div
+            className="inline-flex items-center gap-1.5 bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg px-2 py-1 text-[11px] text-[var(--text-muted)]"
+            title="Hide very brief pick-noise transients"
+          >
+            <span>Min</span>
+            <input
+              type="range"
+              min={30}
+              max={180}
+              step={10}
+              value={minDurationMs}
+              onChange={(e) => setMinDurationMs(Number(e.target.value))}
+              className="w-14 accent-[var(--accent-primary)] cursor-pointer"
+              aria-label="Minimum note duration in milliseconds"
+            />
+            <span className="font-mono text-[var(--text-primary)] w-9">
+              {minDurationMs}ms
+            </span>
+          </div>
+
+          <div
+            className="inline-flex rounded-lg bg-[var(--bg-card)] border border-[var(--border-subtle)] p-0.5"
+            title="Quantize note positions to detected beats"
+          >
+            {(['1/16', '1/8', 'off'] as const).map((qm) => (
+              <button
+                key={qm}
+                type="button"
+                onClick={() => setQuantizeMode(qm)}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-mono transition cursor-pointer ${
+                  quantizeMode === qm
+                    ? 'bg-[var(--accent-primary)] text-slate-950 font-semibold'
+                    : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {qm === 'off' ? 'Raw' : qm}
+              </button>
+            ))}
+          </div>
+
+          <select
+            value={tuningId}
+            onChange={(e) => setTuningId(e.target.value as GuitarTuningId)}
+            className="bg-[var(--bg-card)] border border-[var(--border-subtle)] rounded-lg px-2 py-1 text-[11px] font-mono text-[var(--text-primary)] focus:outline-none cursor-pointer"
+            aria-label="Guitar tuning"
+          >
+            {(Object.keys(GUITAR_TUNINGS) as GuitarTuningId[]).map((tid) => (
+              <option key={tid} value={tid}>
+                {GUITAR_TUNINGS[tid].label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            disabled={visibleNotes.length === 0}
+            onClick={() => downloadMidiFile(visibleNotes, bpm || 120, trackTitle, rangeStart)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[var(--accent-primary)] text-slate-950 hover:opacity-90 disabled:opacity-40 cursor-pointer"
+            title="Download filtered notes & pitch bends as Standard MIDI (.mid)"
+          >
+            <Download className="w-3 h-3" />
+            <span>.MID</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={fretMap.size === 0}
+            onClick={() => setShowAscii(true)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-emerald-400 text-slate-950 hover:opacity-90 disabled:opacity-40 cursor-pointer"
+          >
+            <FileCode2 className="w-3 h-3" />
+            <span>ASCII Tab</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onStartReconfigure}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-slate-500 cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Re-run</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onClearMidiTab}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] bg-[var(--bg-card)] border border-[var(--border-subtle)] text-[var(--text-muted)] hover:text-rose-300 hover:border-rose-500/40 cursor-pointer"
+          >
+            <Trash2 className="w-3 h-3" />
+            <span>Clear</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Scrollable Horizontal Viewport Syncing Tab + Note Roll */}
+      <div className="rounded-xl border border-[var(--border-subtle)] bg-[#0d121c] overflow-hidden">
+        <div className="px-3 py-1.5 bg-[var(--bg-card)] border-b border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-[var(--text-primary)]">
+              {midiTab.scope === 'loop'
+                ? `Loop (${formatTime(rangeStart)} → ${formatTime(rangeEnd)})`
+                : 'Full Song'}
+            </span>
+            <span className="font-mono">
+              {visibleNotes.length} / {midiTab.notes.length} notes ·{' '}
+              {midiTab.source.toUpperCase()} · {midiTab.backend.toUpperCase()}
+            </span>
+          </div>
+          {visibleNotes.length > fretMap.size && (
+            <span className="text-amber-300">
+              {visibleNotes.length - fretMap.size} of {visibleNotes.length} notes fit only in the roll and MIDI.
+              This tuning has six strings and a 24-fret limit.
+            </span>
+          )}
+        </div>
+
+        <div className="flex">
+          {/* Sticky Left Labels Column */}
+          <div className="w-9 shrink-0 bg-[#101724] border-r border-[var(--border-subtle)] flex flex-col">
+            {viewMode !== 'roll' && (
+              <div className="pt-[18px] pb-2 flex flex-col">
+                {tuning.stringNames.map((sName, idx) => (
+                  <div
+                    key={idx}
+                    className="h-6 flex items-center justify-center font-mono text-[11px] font-bold text-[var(--text-muted)]"
+                  >
+                    {sName}
+                  </div>
+                ))}
+              </div>
+            )}
+            {viewMode !== 'tab' && (
+              <div
+                className={`h-[116px] flex flex-col justify-between py-1.5 text-center font-mono text-[9px] text-[var(--text-muted)] ${
+                  viewMode === 'both' ? 'border-t border-[var(--border-subtle)]' : ''
+                }`}
+              >
+                <span>{midiToNoteName(maxRollMidi)}</span>
+                <span>{midiToNoteName(Math.round((maxRollMidi + minRollMidi) / 2))}</span>
+                <span>{midiToNoteName(minRollMidi)}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Synchronized Horizontally Scrollable Track */}
+          <div
+            ref={scrollContainerRef}
+            onScroll={readViewport}
+            className="flex-1 overflow-x-auto overflow-y-hidden"
+          >
+            <div className="relative" style={{ width: trackWidthPx }}>
+              {/* 6-String Guitar Tab Track */}
+              {viewMode !== 'roll' && (
+                <div className="relative h-[170px]">
+                  {Array.from({ length: 6 }, (_, s) => (
+                    <div
+                      key={s}
+                      className="absolute left-0 right-0 h-px bg-slate-400/20 pointer-events-none"
+                      style={{ top: 30 + s * 24 }}
+                    />
+                  ))}
+
+                  {visibleBeats.map((b, idx) => {
+                      const bx = ((b.time - rangeStart) / spanDuration) * trackWidthPx;
+                      return (
+                        <div key={`bar-${idx}`}>
+                          <div
+                            className="absolute top-4 bottom-2 w-px bg-amber-400/35 pointer-events-none"
+                            style={{ left: bx }}
+                          />
+                          <span
+                            className="absolute top-0.5 font-mono text-[10px] text-[var(--text-muted)] pointer-events-none"
+                            style={{ left: bx + 3 }}
+                          >
+                            B{b.barNumber}
+                          </span>
+                        </div>
+                      );
+                    })}
+
+                  {trackNotes.map((n) => {
+                    const pos = fretMap.get(n.id);
+                    if (!pos) return null;
+                    const x = clamp(
+                      ((n.start - rangeStart) / spanDuration) * trackWidthPx,
+                      12,
+                      trackWidthPx - 12,
+                    );
+                    const y = 30 + pos.stringIdx * 24;
+                    const isSelected = selectedNote?.id === n.id;
+                    const isActiveNow =
+                      currentTime >= n.start && currentTime <= n.start + n.duration;
+                    const label =
+                      n.bendSemitones > 0
+                        ? `${pos.fret}b${pos.fret + n.bendSemitones}`
+                        : String(pos.fret);
+
+                    return (
+                      <button
+                        key={n.id}
+                        type="button"
+                        onClick={() => handleSelectNote(n)}
+                        style={{ left: x, top: y }}
+                        title={`${midiToNoteName(n.midi)} · Str ${pos.stringIdx + 1} Fret ${pos.fret} (${Math.round(n.confidence * 100)}%)`}
+                        className={`absolute -translate-x-1/2 -translate-y-1/2 min-w-[22px] h-[19px] px-1 rounded border font-mono text-[11px] font-bold flex items-center justify-center cursor-pointer transition ${
+                          isActiveNow
+                            ? 'bg-emerald-400 border-emerald-300 text-slate-950 z-10'
+                            : isSelected
+                              ? 'bg-emerald-500/25 border-emerald-400 text-emerald-100 ring-2 ring-emerald-400/25 z-10'
+                              : n.bendSemitones > 0
+                                ? 'bg-[#162032] border-amber-400/70 text-amber-200 hover:border-emerald-400'
+                                : n.confidence < 0.5
+                                  ? 'bg-[#162032] border-dashed border-slate-500 text-slate-300 opacity-75 hover:border-emerald-400'
+                                  : 'bg-[#162032] border-slate-600 text-[var(--text-primary)] hover:border-emerald-400'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* MIDI Note Roll + Pitch Bend Track */}
+              {viewMode !== 'tab' && (
+                <div
+                  className={`relative h-[116px] bg-[#0b1019] ${
+                    viewMode === 'both' ? 'border-t border-[var(--border-subtle)]' : ''
+                  }`}
+                >
+                  {trackNotes.map((n) => {
+                    const left = clamp(
+                      ((n.start - rangeStart) / spanDuration) * trackWidthPx,
+                      0,
+                      trackWidthPx - 6,
+                    );
+                    const width = Math.max(
+                      6,
+                      (n.duration / spanDuration) * trackWidthPx,
+                    );
+                    const normY = clamp((n.midi - minRollMidi) / rollSpan, 0, 1);
+                    const top = Math.round(100 - normY * 90);
+                    const isSelected = selectedNote?.id === n.id;
+                    const isActiveNow =
+                      currentTime >= n.start && currentTime <= n.start + n.duration;
+
+                    return (
+                      <button
+                        key={`r-${n.id}`}
+                        type="button"
+                        onClick={() => handleSelectNote(n)}
+                        style={{ left, width, top }}
+                        title={`${midiToNoteName(n.midi)} (${Math.round(n.confidence * 100)}%)`}
+                        className={`absolute h-2.5 rounded-sm border cursor-pointer ${
+                          isActiveNow
+                            ? 'bg-emerald-400 border-emerald-200 z-10'
+                            : isSelected
+                              ? 'bg-emerald-500/60 border-emerald-300 z-10'
+                              : n.confidence < 0.5
+                                ? 'bg-amber-500/30 border-dashed border-amber-400/75'
+                                : 'bg-sky-400/45 border-sky-400/85 hover:bg-sky-400/70'
+                        }`}
+                      >
+                        {n.bendSemitones > 0 && (
+                          <span className="pointer-events-none absolute left-1/3 right-0.5 -top-1.5 h-1.5 border-t-2 border-amber-400 rounded-t-full" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Continuous Playhead Line across Tab + Roll */}
+              {playheadInRange && playheadPx >= 0 && (
+                <div
+                  className="pointer-events-none absolute top-0 bottom-0 w-0.5 bg-slate-100/90 z-20"
+                  style={{ left: playheadPx }}
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Selected Note Quick-Edit Bar */}
+      {selectedNote && (() => {
+        const pos = fretMap.get(selectedNote.id);
+        const sName = pos ? tuning.stringNames[pos.stringIdx] : '?';
+        return (
+          <div className="bg-[var(--bg-card)] border border-emerald-500/40 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-mono font-semibold">
+                {midiToNoteName(selectedNote.midi)} (MIDI {selectedNote.midi})
+              </span>
+              {pos && (
+                <span className="px-2 py-0.5 rounded bg-[var(--bg-app)] border border-[var(--border-subtle)] font-mono text-[var(--text-primary)]">
+                  String {pos.stringIdx + 1} ({sName}) · Fret {pos.fret}
+                </span>
+              )}
+              <span className="font-mono text-[var(--text-muted)]">
+                Conf {Math.round(selectedNote.confidence * 100)}%
+                {selectedNote.bendSemitones > 0
+                  ? ` · Bend +${selectedNote.bendSemitones} st`
+                  : ` · ${Math.round(selectedNote.duration * 1000)} ms`}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleShiftString(-1)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-[var(--bg-app)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-emerald-400 cursor-pointer"
+                title="Move same note pitch to a higher string"
+              >
+                <ArrowUp className="w-3 h-3" />
+                <span>String</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleShiftString(1)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-[var(--bg-app)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-emerald-400 cursor-pointer"
+                title="Move same note pitch to a lower string"
+              >
+                <ArrowDown className="w-3 h-3" />
+                <span>String</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNudgeMidi(-1)}
+                className="px-2 py-1 rounded text-[11px] font-mono bg-[var(--bg-app)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-slate-500 cursor-pointer"
+              >
+                Fret -1
+              </button>
+              <button
+                type="button"
+                onClick={() => handleNudgeMidi(1)}
+                className="px-2 py-1 rounded text-[11px] font-mono bg-[var(--bg-app)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-slate-500 cursor-pointer"
+              >
+                Fret +1
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  playAuditionTone(
+                    selectedNote.midi +
+                      (selectedNote.bendSemitones > 0 ? selectedNote.bendSemitones : 0),
+                  )
+                }
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] font-semibold bg-[var(--accent-primary)] text-slate-950 hover:opacity-90 cursor-pointer"
+              >
+                <Volume2 className="w-3 h-3" />
+                <span>Audition</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDeleteSelected}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] bg-[var(--bg-app)] border border-rose-500/40 text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Delete</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Inline Copyable ASCII Tab Preview Drawer */}
+      {asciiPreview !== null && (
+        <div className="bg-[var(--bg-card)] border border-emerald-500/40 rounded-lg p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[var(--text-primary)]">
+              ASCII Guitar Tab ({tuning.label})
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(asciiPreview);
+                    setCopyStatus('copied');
+                  } catch {
+                    setCopyStatus('failed');
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold bg-emerald-400 text-slate-950 cursor-pointer"
+              >
+                {copyStatus === 'copied' ? (
+                  <Check className="w-3 h-3" />
+                ) : (
+                  <Copy className="w-3 h-3" />
+                )}
+                <span>{copyStatus === 'copied' ? 'Copied!' : 'Copy'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAscii(false)}
+                className="p-1 rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                aria-label="Close ASCII tab preview"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+          {copyStatus === 'failed' && (
+            <p role="alert" className="text-xs text-amber-300">
+              Clipboard unavailable. Select the tab below and copy it manually.
+            </p>
+          )}
+          <pre className="p-2.5 rounded bg-[var(--bg-app)] border border-[var(--border-subtle)] font-mono text-[11px] text-slate-200 overflow-x-auto max-h-56 leading-relaxed">
+            {asciiPreview}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+});

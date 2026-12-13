@@ -67,6 +67,19 @@ export interface CachedAnalysisModelInfo {
   bytes: number;
 }
 
+export const BASIC_PITCH_MODEL_SPEC = {
+  label: 'Spotify Basic Pitch (ICASSP 2022)',
+  fileName: 'nmp.onnx',
+  url: 'https://huggingface.co/AEmotionStudio/basic-pitch-onnx-models/resolve/main/nmp.onnx',
+  approxBytes: 230_000,
+  approxLabel: '~230 kB',
+} as const;
+
+export interface CachedBasicPitchInfo {
+  cached: boolean;
+  bytes: number;
+}
+
 export interface CachedModelInfo {
   precision: StemModelPrecision;
   cached: boolean;
@@ -193,6 +206,28 @@ export async function clearCachedAnalysisModels(): Promise<void> {
       }
     }),
   );
+}
+
+export async function getCachedBasicPitchInfo(): Promise<CachedBasicPitchInfo> {
+  const dir = await getModelsDir(false);
+  if (!dir) return { cached: false, bytes: 0 };
+  try {
+    const fileHandle = await dir.getFileHandle(BASIC_PITCH_MODEL_SPEC.fileName);
+    const file = await fileHandle.getFile();
+    return { cached: file.size > 200_000, bytes: file.size };
+  } catch {
+    return { cached: false, bytes: 0 };
+  }
+}
+
+export async function clearCachedBasicPitchModel(): Promise<void> {
+  const dir = await getModelsDir(false);
+  if (!dir) return;
+  try {
+    await dir.removeEntry(BASIC_PITCH_MODEL_SPEC.fileName);
+  } catch {
+    // Ignore missing entry
+  }
 }
 
 async function ensureOpfsBinary(params: {
@@ -330,6 +365,24 @@ export async function ensureAnalysisModelInOpfs(
     label: spec.label,
     approxBytes: spec.approxBytes,
     minValidBytes: 500_000,
+    signal: options?.signal,
+    onProgress: options?.onProgress,
+  });
+}
+
+/**
+ * Loads the Spotify Basic Pitch ONNX model buffer from OPFS, or downloads it from Hugging Face.
+ */
+export async function ensureBasicPitchInOpfs(options?: {
+  signal?: AbortSignal;
+  onProgress?: (downloadedBytes: number, totalBytes: number) => void;
+}): Promise<ArrayBuffer> {
+  return ensureOpfsBinary({
+    fileName: BASIC_PITCH_MODEL_SPEC.fileName,
+    url: BASIC_PITCH_MODEL_SPEC.url,
+    label: BASIC_PITCH_MODEL_SPEC.label,
+    approxBytes: BASIC_PITCH_MODEL_SPEC.approxBytes,
+    minValidBytes: 200_000,
     signal: options?.signal,
     onProgress: options?.onProgress,
   });

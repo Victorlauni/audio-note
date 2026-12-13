@@ -6,6 +6,15 @@ import {
 
 const INT16_TO_FLOAT = 1 / 32768;
 
+export function stemRangeCovers(
+  stems: Pick<StoredProjectStems, 'scope' | 'rangeStart' | 'rangeEnd'>,
+  rangeStart: number,
+  rangeEnd: number,
+): boolean {
+  return stems.scope === 'full' ||
+    (rangeStart >= stems.rangeStart && rangeEnd <= stems.rangeEnd);
+}
+
 /**
  * Produces a stereo `[left, right]` mix buffer ready for `SignalsmithStretch.addBuffers()`.
  *
